@@ -242,3 +242,14 @@ All images are **derived**, built by the test builders from R1 to R6, R8 and R12
   block count is not a multiple of the chunk ratio. Regression test `diff::whole_table_scan_accepts_the_padded_last_chunk`.
 - Weaker than the rows claim: `vhdx.hostile.alloc` has no allocator count (see ROADMAP); `vhdx.hostile.truncate` flips
   the bytes of the small structures, not every byte of the BAT or payload.
+
+## The command-line crate (2026-12-03)
+
+`vhdkit-cli/` is a separate crate (D3) that wraps `inspect` for a caller that runs it as a child process. Its GUID
+text is the lowercase 8-4-4-4-12 form of the MS-DTYP packet byte order, **unverified** (R7, D9). A real-image check that
+needs no Hyper-V: write a VHDX with a tool that does not (`diskpart` `create vdisk` from an elevated prompt uses the
+Virtual Disk Service; `qemu-img create -f vhdx` if installed; or any image the owner supplies), read the 16 bytes of the
+BAT region entry in the region table at 192 KB, and compare them with the region GUID in R8. If the bytes are
+`66 77 C2 2D 23 F6 00 42 9D 64 11 5E 9B FD 4A 08`, the first three fields are little-endian and R7 closes. The same file's
+header gives a FileWriteGuid to compare against any tool that prints it. Neither `qemu-img` nor an elevated `diskpart`
+was available in the session that wrote this, so it was not run.

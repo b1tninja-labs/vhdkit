@@ -1,0 +1,58 @@
+# use vhdkit::{Guid, crc32c::checksum};
+# const MB: usize = 1 << 20;
+# fn seal(b: &mut [u8]) {
+#     b[4..8].fill(0);
+#     let crc = checksum(b);
+#     b[4..8].copy_from_slice(&crc.to_le_bytes());
+# }
+# // A 4 MiB dynamic image: one 1 MiB block, mapped at 3 MiB and starting with b"hello".
+# fn tiny_image() -> Vec<u8> {
+#     let mut img = vec![0u8; 4 * MB];
+#     img[..8].copy_from_slice(b"vhdxfile");
+#     let mut h = [0u8; 4096];
+#     h[..4].copy_from_slice(b"head");
+#     h[16..32].fill(1); // FileWriteGuid
+#     h[32..48].fill(2); // DataWriteGuid; LogGuid stays zero: no log
+#     h[66] = 1; // Version
+#     for (seq, at) in [(1u8, 65536), (2, 131072)] {
+#         h[8] = seq;
+#         seal(&mut h);
+#         img[at..at + 4096].copy_from_slice(&h);
+#     }
+#     let mut t = vec![0u8; 65536];
+#     t[..4].copy_from_slice(b"regi");
+#     t[8] = 2; // EntryCount
+#     for (i, (id, off)) in [(Guid::REGION_BAT, MB), (Guid::REGION_METADATA, 2 * MB)].iter().enumerate() {
+#         let at = 16 + 32 * i;
+#         t[at..at + 16].copy_from_slice(id.as_bytes());
+#         t[at + 16..at + 24].copy_from_slice(&(*off as u64).to_le_bytes());
+#         t[at + 24..at + 28].copy_from_slice(&(MB as u32).to_le_bytes());
+#         t[at + 28] = 1; // Required
+#     }
+#     seal(&mut t);
+#     img[196608..196608 + 65536].copy_from_slice(&t);
+#     img[262144..262144 + 65536].copy_from_slice(&t);
+#     let items: [(Guid, Vec<u8>); 5] = [
+#         (Guid::ITEM_FILE_PARAMETERS, [(MB as u32).to_le_bytes(), [0; 4]].concat()),
+#         (Guid::ITEM_VIRTUAL_DISK_SIZE, (MB as u64).to_le_bytes().to_vec()),
+#         (Guid::ITEM_VIRTUAL_DISK_ID, vec![3; 16]),
+#         (Guid::ITEM_LOGICAL_SECTOR_SIZE, 512u32.to_le_bytes().to_vec()),
+#         (Guid::ITEM_PHYSICAL_SECTOR_SIZE, 4096u32.to_le_bytes().to_vec()),
+#     ];
+#     let m = &mut img[2 * MB..3 * MB];
+#     m[..8].copy_from_slice(b"metadata");
+#     m[10] = items.len() as u8; // EntryCount
+#     for (i, (id, bytes)) in items.iter().enumerate() {
+#         let (at, off) = (32 + 32 * i, 65536 + 4096 * i);
+#         m[at..at + 16].copy_from_slice(id.as_bytes());
+#         m[at + 16..at + 20].copy_from_slice(&(off as u32).to_le_bytes());
+#         m[at + 20..at + 24].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+#         m[at + 24] = 4; // IsRequired
+#         m[off..off + bytes.len()].copy_from_slice(bytes);
+#     }
+#     // The only BAT entry: payload block 0, FullyPresent (6), at 3 MiB.
+#     img[MB..MB + 8].copy_from_slice(&(6u64 | (3 << 20)).to_le_bytes());
+#     img[3 * MB..3 * MB + 5].copy_from_slice(b"hello");
+#     img
+# }
+# let image = tiny_image();

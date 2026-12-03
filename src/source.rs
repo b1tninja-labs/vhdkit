@@ -26,6 +26,21 @@ pub trait ByteSource {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error>;
 }
 
+/// A byte slice is a source; so is a reference to one, which is how an in-memory image is passed:
+/// `&image[..]` or `&vec[..]`.
+///
+/// ```
+/// use vhdkit::{ByteSource, Error};
+///
+/// let bytes = vec![1u8, 2, 3, 4];
+/// let source: &[u8] = &bytes;
+/// assert_eq!(ByteSource::len(source), 4);
+/// let mut buf = [0u8; 2];
+/// source.read_at(1, &mut buf).unwrap();
+/// assert_eq!(buf, [2, 3]);
+/// // Reads are exact: one byte too many is an error, never a short read.
+/// assert_eq!(source.read_at(3, &mut buf), Err(Error::Truncated));
+/// ```
 impl ByteSource for [u8] {
     fn len(&self) -> u64 {
         self.len() as u64

@@ -468,6 +468,19 @@ impl<S: ByteSource + ?Sized> ByteSource for Replayed<'_, S> {
 /// * [`Error::Corrupt`] when no valid, complete log sequence exists (2.3.3).
 /// * [`Error::Limit`] when the scan budget, the overlay cap or the file length cap is exceeded.
 /// * [`Error::Unsupported`], [`Error::Invalid`] from the header check.
+///
+/// ```
+#[doc = include_str!("../docs/tiny_image.txt")]
+/// use vhdkit::header;
+/// use vhdkit::log::{ReplayLimits, needed, replay};
+///
+/// let src = &image[..];
+/// let header = header::read_current(&src).unwrap().header;
+/// // The tiny image has a zero LogGuid: no log, nothing to replay.
+/// assert!(!needed(&header));
+/// let limits = ReplayLimits::new().with_overlay_cap(1 << 20);
+/// assert!(replay(&src, &header, limits).unwrap().is_none());
+/// ```
 pub fn replay<S: ByteSource + ?Sized>(
     source: &S,
     header: &Header,

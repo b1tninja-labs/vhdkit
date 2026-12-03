@@ -17,6 +17,9 @@ machine):
 - `msrv`: Rust 1.85, `cargo test` in `.` and in `vhdkit-cli`, ubuntu only. It calls `cargo +1.85 test`, because each
   crate's `rust-toolchain.toml` says `stable` and would otherwise override the installed 1.85 (the old job had this
   defect and was in effect testing on stable).
+- `nostd`: ubuntu only, stable Rust with the `x86_64-unknown-none` target added through the action's `targets:` input,
+  `cargo build --lib --target x86_64-unknown-none` in `.`. That target ships no `std`, so the build proves the library's
+  `no_std` + `alloc` claim. Built clean on 2026-12-03 on stable and on 1.85 (run locally; the CI job itself is unrun).
 - Action pins are unchanged: `actions/checkout@v4`, `dtolnay/rust-toolchain@stable` and `@1.85`.
 
 The sections below describe the workflow as it was before this change.

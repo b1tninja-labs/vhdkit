@@ -850,3 +850,197 @@ fn truncation_at_every_structure_boundary() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Mutation-evidence tests: each pins one behaviour of `src/main.rs` that a single-line mutation
+// had left green (ROADMAP.md, `vhdx.cli`, "mutation evidence").
+// ---------------------------------------------------------------------------------------------
+
+fn full_fixed_image(leave: bool) -> Vec<u8> {
+    let mut b = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    b.leave_allocated = leave;
+    for block in 0..4 {
+        b.present_block(block, |_| 7);
+    }
+    b.build()
+}
+
+#[test]
+fn disk_type_text_covers_fixed_dynamic_and_undetermined() {
+    let text = |img: &[u8], extra: &[&str]| {
+        let r = inspect_bytes("disktype.vhdx", img, extra);
+        check_contract(&r);
+        assert_eq!(r.code, 0, "{}", r.stdout);
+        r.stdout
+    };
+    assert!(text(&full_fixed_image(true), &[]).contains("\"disk_type\":\"fixed\""));
+    assert!(text(&full_fixed_image(false), &[]).contains("\"disk_type\":\"dynamic\""));
+    // The scan cap reaches the CLI: two of four blocks scanned cannot decide.
+    let capped = ["--max-entries", "2"];
+    assert!(text(&full_fixed_image(true), &capped).contains("\"disk_type\":\"undetermined\""));
+    assert!(
+        text(&full_fixed_image(true), &["--max-entries", "4"]).contains("\"disk_type\":\"fixed\"")
+    );
+    // LeaveBlockAllocated set but a block missing: dynamic.
+    let mut b = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    b.leave_allocated = true;
+    b.present_block(0, |_| 1);
+    assert!(text(&b.build(), &[]).contains("\"disk_type\":\"dynamic\""));
+}
+
+#[test]
+fn a_valid_pending_log_is_reported_true_with_exit_0() {
+    let mut b = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    let m0 = b.present_block(0, |_| 9);
+    let entry = common::log_entry_overwrite(common::guid(0x1C), 1, m0 * MB, &[0xEE; 4096]);
+    b.set_log(&entry);
+    let r = inspect_bytes("log-valid.vhdx", &b.build(), &[]);
+    check_contract(&r);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+    assert!(r.stdout.contains("\"log_pending\":true,"), "{}", r.stdout);
+    let none = inspect_bytes(
+        "log-none.vhdx",
+        &ImageBuilder::new(4 * MB, 1 << 20, 512).build(),
+        &[],
+    );
+    assert!(none.stdout.contains("\"log_pending\":false,"));
+}
+
+#[test]
+fn a_repeated_max_entries_is_a_usage_error() {
+    let r = cli(&[
+        "inspect",
+        "--max-entries",
+        "1",
+        "--max-entries",
+        "2",
+        "x.vhdx",
+    ]);
+    check_contract(&r);
+    assert_eq!(r.code, 4, "{}", r.stdout);
+    assert_eq!(kind_of(&r), "usage");
+}
+
+#[test]
+#[allow(clippy::permissions_set_readonly_false)]
+fn a_read_only_file_is_inspected() {
+    let path = temp("attr-readonly.vhdx");
+    std::fs::write(&path, ImageBuilder::new(4 * MB, 1 << 20, 512).build()).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&path, perms.clone()).unwrap();
+    let r = cli(&["inspect", path.to_str().unwrap()]);
+    perms.set_readonly(false);
+    std::fs::set_permissions(&path, perms).unwrap();
+    let _ = std::fs::remove_file(&path);
+    check_contract(&r);
+    // Asking the OS for write access to a read-only file would fail with exit 4.
+    assert_eq!(r.code, 0, "{}", r.stdout);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_held_open_for_read_write_and_delete_can_still_be_inspected() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let path = temp("shared-by-a-host.vhdx");
+    std::fs::write(&path, ImageBuilder::new(4 * MB, 1 << 20, 512).build()).unwrap();
+    // GENERIC_READ | GENERIC_WRITE | DELETE, shared read/write/delete, like a running host.
+    let holder = std::fs::OpenOptions::new()
+        .access_mode(0x8000_0000 | 0x4000_0000 | 0x0001_0000)
+        .share_mode(7)
+        .open(&path)
+        .unwrap();
+    let r = cli(&["inspect", path.to_str().unwrap()]);
+    drop(holder);
+    let _ = std::fs::remove_file(&path);
+    check_contract(&r);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_read_error_after_a_successful_open_is_io_exit_4() {
+    let path = temp("locked-range.vhdx");
+    std::fs::write(&path, ImageBuilder::new(4 * MB, 1 << 20, 512).build()).unwrap();
+    // An exclusive lock held through another handle: open and metadata succeed, every read fails
+    // with a lock violation, which the library sees as `Error::Source`.
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    holder.lock().unwrap();
+    let r = cli(&["inspect", path.to_str().unwrap()]);
+    holder.unlock().unwrap();
+    drop(holder);
+    let _ = std::fs::remove_file(&path);
+    check_contract(&r);
+    assert_eq!(r.code, 4, "{}", r.stdout);
+    assert_eq!(kind_of(&r), "io");
+    assert!(!r.stdout.contains("cannot open"), "{}", r.stdout);
+}
+
+/// Run with extra environment and a 20 s watchdog, so a missing deadline fails instead of hanging.
+#[cfg(debug_assertions)]
+fn cli_env(args: &[&str], env: &[(&str, &str)]) -> Run {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vhdkit-cli"))
+        .args(args)
+        .envs(env.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > std::time::Duration::from_secs(20) {
+            child.kill().unwrap();
+            panic!("the child outlived the watchdog");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    Run {
+        code: out.status.code().unwrap(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_panic_is_caught_and_reported_as_invalid_exit_2() {
+    let r = cli_env(
+        &["inspect", "x.vhdx"],
+        &[("VHDKIT_CLI_TEST_FAULT", "panic")],
+    );
+    assert_eq!(r.code, 2, "{} / {}", r.stdout, r.stderr);
+    assert_eq!(
+        r.stdout,
+        "{\"ok\":false,\"error\":{\"kind\":\"invalid\",\"message\":\"internal error\"}}\n"
+    );
+    // The panic hook keeps the message short and off stdout.
+    assert!(
+        r.stderr.contains("vhdkit-cli: internal error"),
+        "{}",
+        r.stderr
+    );
+    assert!(!r.stderr.contains("panicked"), "{}", r.stderr);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn the_deadline_ends_a_stalled_run_with_io_exit_4() {
+    let r = cli_env(
+        &["inspect", "x.vhdx"],
+        &[
+            ("VHDKIT_CLI_TEST_FAULT", "stall"),
+            ("VHDKIT_CLI_TEST_DEADLINE_MS", "300"),
+        ],
+    );
+    assert_eq!(r.code, 4, "{} / {}", r.stdout, r.stderr);
+    assert_eq!(
+        r.stdout,
+        "{\"ok\":false,\"error\":{\"kind\":\"io\",\"message\":\"internal deadline exceeded\"}}\n"
+    );
+}

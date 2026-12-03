@@ -512,3 +512,12 @@ fn validate_all_is_bounded_before_it_allocates() {
         Err(Error::Limit("BAT entries scanned"))
     );
 }
+
+/// A dynamic table of 4 entries has no entry for the bitmap block (index 2048): the read is refused,
+/// not made past the table.
+#[test]
+fn entry_past_the_table_is_refused() {
+    let img = Img::new();
+    let b = bat(&img, false);
+    assert_eq!(b.bitmap_entry(&img, 0), Err(Error::Invalid("BAT index")));
+}

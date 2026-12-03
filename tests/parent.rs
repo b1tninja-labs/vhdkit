@@ -251,6 +251,9 @@ fn parent_linkage_is_required_and_must_be_a_braced_guid() {
         "{83ed0ec3-24c8-49a6-a959-5e4bf1288bf}",
         "{83ed0ec3-24c8-49a6-a959-5e4bf1288bfbb}",
         "(83ed0ec3-24c8-49a6-a959-5e4bf1288bfb)",
+        "x83ed0ec3-24c8-49a6-a959-5e4bf1288bfb}",
+        "{83ed0ec3x24c8-49a6-a959-5e4bf1288bfb}",
+        "{83ed0ec3-24c8-49a6-a959-5e4bf1288bfb]",
     ] {
         let l = ParentLocator::parse(&item(&[("parent_linkage", bad), ("relative_path", "r")]))
             .unwrap();

@@ -287,6 +287,57 @@ pub struct BitmapEntry {
     pub file_offset: Option<u64>,
 }
 
+/// A bounded read-ahead over the BAT region: the bytes of at most [`EntryWindow::LEN`] consecutive
+/// entries, refilled from the source when an entry falls outside them. It is allocated on first use
+/// at that fixed size and never grows, whatever the table or the read range.
+#[derive(Clone, Debug, Default)]
+pub struct EntryWindow {
+    start: u64,
+    bytes: Vec<u8>,
+}
+
+impl EntryWindow {
+    /// The most bytes one refill reads (8192 entries).
+    pub const LEN: u64 = 64 * 1024;
+
+    /// An empty window; it reads nothing until the first entry is asked for.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            start: 0,
+            bytes: Vec::new(),
+        }
+    }
+
+    /// The raw entry at file offset `at`; `region_end` is the end of the BAT region, which bounds
+    /// the refill so it never reads past the table.
+    fn entry<S: ByteSource + ?Sized>(
+        &mut self,
+        source: &S,
+        at: u64,
+        region_end: u64,
+    ) -> Result<u64, Error> {
+        let held = self.bytes.len() as u64;
+        if self.bytes.is_empty() || at < self.start || at - self.start + ENTRY_SIZE > held {
+            // The caller checked `at + 8 <= region_end`, so the length is at least 8.
+            let len = Self::LEN.min(region_end - at);
+            let len = usize::try_from(len).map_err(|_| Error::Limit("BAT window"))?;
+            self.bytes.clear();
+            self.bytes.resize(len, 0);
+            if let Err(e) = source.read_at(at, &mut self.bytes) {
+                self.bytes.clear();
+                return Err(e);
+            }
+            self.start = at;
+        }
+        let i = usize::try_from(at - self.start).map_err(|_| Error::Truncated)?;
+        let raw: [u8; 8] = self.bytes[i..i + 8]
+            .try_into()
+            .map_err(|_| Error::Truncated)?;
+        Ok(u64::from_le_bytes(raw))
+    }
+}
+
 /// A lazy view of the BAT region of one file: entries are read one at a time from the source, never
 /// the whole table (the table can be hundreds of megabytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -341,13 +392,22 @@ impl Bat {
         self.geometry.total_entries(self.differencing)
     }
 
-    fn raw_entry<S: ByteSource + ?Sized>(&self, source: &S, index: u64) -> Result<BatEntry, Error> {
+    fn raw_entry<S: ByteSource + ?Sized>(
+        &self,
+        source: &S,
+        index: u64,
+        window: Option<&mut EntryWindow>,
+    ) -> Result<BatEntry, Error> {
         if index >= self.total_entries() {
             return Err(Error::Invalid("BAT index"));
         }
         // `index * 8` is within the region, which `new` checked fits in the file.
         let at = self.region_offset + index * ENTRY_SIZE;
-        BatEntry::decode(u64::from_le_bytes(read_array::<8, S>(source, at)?))
+        let raw = match window {
+            None => u64::from_le_bytes(read_array::<8, S>(source, at)?),
+            Some(w) => w.entry(source, at, self.region_offset + self.region_length)?,
+        };
+        BatEntry::decode(raw)
     }
 
     /// A block of `len` bytes at the entry's offset must lie after the header section and inside the
@@ -381,11 +441,36 @@ impl Bat {
         source: &S,
         block: u64,
     ) -> Result<PayloadEntry, Error> {
+        self.payload_entry_with(source, block, None)
+    }
+
+    /// As [`payload_entry`](Self::payload_entry), reading the entry through `window`: one source
+    /// read of up to [`EntryWindow::LEN`] bytes serves every entry in it, so a scan over many
+    /// blocks costs one read per window, not one per entry. The result is the same.
+    ///
+    /// # Errors
+    ///
+    /// As [`payload_entry`](Self::payload_entry).
+    pub fn payload_entry_windowed<S: ByteSource + ?Sized>(
+        &self,
+        source: &S,
+        block: u64,
+        window: &mut EntryWindow,
+    ) -> Result<PayloadEntry, Error> {
+        self.payload_entry_with(source, block, Some(window))
+    }
+
+    fn payload_entry_with<S: ByteSource + ?Sized>(
+        &self,
+        source: &S,
+        block: u64,
+        window: Option<&mut EntryWindow>,
+    ) -> Result<PayloadEntry, Error> {
         let index = self
             .geometry
             .payload_entry_index(block)
             .ok_or(Error::Invalid("payload block index"))?;
-        let entry = self.raw_entry(source, index)?;
+        let entry = self.raw_entry(source, index, window)?;
         let state = PayloadState::from_raw(entry.state)?;
         if state == PayloadState::PartiallyPresent {
             if !self.differencing {
@@ -428,7 +513,7 @@ impl Bat {
             .geometry
             .bitmap_entry_index(chunk)
             .ok_or(Error::Invalid("sector bitmap block index"))?;
-        let entry = self.raw_entry(source, index)?;
+        let entry = self.raw_entry(source, index, None)?;
         let state = SectorBitmapState::from_raw(entry.state)?;
         let file_offset = if state == SectorBitmapState::Present {
             if !self.differencing {

@@ -17,6 +17,7 @@ pub mod guid;
 pub mod header;
 pub mod log;
 pub mod meta;
+pub mod parent;
 pub mod region;
 pub mod source;
 

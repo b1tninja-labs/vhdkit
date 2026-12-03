@@ -585,13 +585,36 @@ fn scan_terminates_on_adversarial_ring() {
     let ov = run(&img, &h).unwrap().unwrap();
     assert_eq!(ov.entry_count(), 1);
 
-    // (c) A long chain of valid, consecutive entries whose Tail never lies in the sequence: each
-    // start position rescans the rest of the chain, which is quadratic. The work budget turns it
-    // into an error instead of a long run.
+    // (c) A long chain of valid, consecutive entries whose Tail never lies in the sequence: every
+    // start position walks the rest of the chain. Each position is validated once, so this ends in
+    // "no valid sequence" and not in the work budget.
     let chain: Vec<(usize, E)> = (0..255)
         .map(|i| (i, E::new(1 + i as u64, 255, vec![])))
         .collect();
-    assert!(matches!(run(&image_with(&chain), &h), Err(Error::Limit(_))));
+    assert!(matches!(
+        run(&image_with(&chain), &h),
+        Err(Error::Corrupt(_))
+    ));
+}
+
+#[test]
+fn a_long_valid_sequence_that_wraps_the_ring_is_found() {
+    // Found by an independent review: sectors 150..255 hold sequence 1..=106 and sectors 0..99
+    // hold 107..=206, every Tail at sector 150, sectors 100..149 empty. That is one valid sequence
+    // (tail at 150, head at 99). The scan starts at sector 0, where the chain is not yet valid, and
+    // used to re-validate the rest of it from every sector until the work budget ran out.
+    let mut entries: Vec<(usize, E)> = Vec::new();
+    for i in 0..106 {
+        entries.push((150 + i, E::new(1 + i as u64, 150, vec![])));
+    }
+    for i in 0..100 {
+        entries.push((i, E::new(107 + i as u64, 150, vec![])));
+    }
+    let ov = run(&image_with(&entries), &header(guid(7)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ov.head_sequence_number(), 206);
+    assert_eq!(ov.entry_count(), 206);
 }
 
 #[test]

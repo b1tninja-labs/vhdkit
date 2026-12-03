@@ -798,6 +798,10 @@ fn find_active<S: ByteSource + ?Sized>(
 ) -> Result<Active, Error> {
     let size = ring.size;
     let mut budget = size.saturating_mul(SCAN_BUDGET_FACTOR);
+    // Each ring position is validated once: a sequence that wraps is re-walked from every sector
+    // before its tail, and without this memo that re-validation (CRC included) is quadratic and
+    // can exhaust the budget on a valid log. `None` is an entry that failed validation.
+    let mut seen: BTreeMap<u64, Option<EntryHeader>> = BTreeMap::new();
     let mut candidate: Option<Active> = None;
     let mut current_tail = 0u64;
     let mut old_tail = 0u64;
@@ -808,11 +812,18 @@ fn find_active<S: ByteSource + ?Sized>(
         let mut total = 0u64;
         let mut last: Option<EntryHeader> = None;
         loop {
-            let entry = match validate_entry(ring, head_pos, log_guid, &mut budget) {
-                Ok(info) => info.header,
-                Err(e @ (Error::Source | Error::Limit(_) | Error::Truncated)) => return Err(e),
-                Err(_) => break,
+            let outcome = if let Some(known) = seen.get(&head_pos) {
+                *known
+            } else {
+                let fresh = match validate_entry(ring, head_pos, log_guid, &mut budget) {
+                    Ok(info) => Some(info.header),
+                    Err(e @ (Error::Source | Error::Limit(_) | Error::Truncated)) => return Err(e),
+                    Err(_) => None,
+                };
+                seen.insert(head_pos, fresh);
+                fresh
             };
+            let Some(entry) = outcome else { break };
             if let Some(prev) = &last {
                 if prev.sequence_number.checked_add(1) != Some(entry.sequence_number) {
                     break;

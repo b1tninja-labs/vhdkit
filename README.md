@@ -30,12 +30,11 @@ Built (`[ok]`):
 - a bounded inspection of one image for a caller that walks the chain itself (`vhdx.inspect`), and the separate
   `vhdkit-cli` front end over it (`vhdx.cli`, see `vhdkit-cli/README.md`).
 
+Closed on 2026-12-03: `vhdx.guid` (byte order confirmed on seven real images, `docs/sources.md`) and
+`vhdx.hostile.alloc` (counting-allocator proof in the separate `vhdkit-allocprobe` crate).
+
 Not done (`[open]`):
 
-- `vhdx.guid`: the GUID byte order is an assumption (see the caveat below).
-- `vhdx.hostile.alloc`: no field sizes an allocation, and the crafted-image table gives an error for each case, but
-  without `unsafe` there is no counting allocator, so "no allocation before a check" is argued from the code, not
-  measured.
 - `vhdx.consumer`: no consumer (`winhive`, `authroots`) has read a hive through this crate from a real image.
 - `vhd.footer`, `vhd.dynamic`, `vhd.diff`: legacy VHD is not built and is blocked on the specification, which is not in
   the corpus (owner decision D2).
@@ -47,16 +46,14 @@ first valid copy is used) and the default caps (D6).
 
 The specification has no structure example (its section 3 is "None"). Every image in the tests, and in the examples
 below, is hand-built by the test builder in `tests/common/mod.rs` from layouts recovered from the specification
-(`docs/sources.md`, "M0 recovery"). **No image written by Windows or another real implementation has been read by this
-crate.**
+(`docs/sources.md`, "M0 recovery"). Exception: on 2026-12-03 the structure bytes (first 1.5 MiB only) of seven real VHDX files written by WSL and Docker
+were read once, outside the test suite, to confirm the GUID byte order (`docs/sources.md`, "Real-image check"); no
+image is stored in the repository, so no test reads one.
 
-In particular, [MS-VHDX] does not state the byte order of its GUIDs (`docs/sources.md` R7, `ROADMAP.md` `vhdx.guid` and
-D9). The crate holds a GUID as the 16 bytes in the file and prints it as `Data1-Data2-Data3-Data4`, with the first
-three fields little-endian, which is the packet representation of [MS-DTYP] 2.3.4.2. That is an assumption. The region
-GUIDs the reader compares against, and the text form of `virtual_disk_id`, `data_write_guid`, `file_write_guid` and the
-parent linkage values, all depend on it. If it is wrong, a real image will fail to open or the identities will print
-with three fields byte-swapped. It closes only against one real image written by Windows, which the owner is asked to
-supply.
+[MS-VHDX] does not state the byte order of its GUIDs (`docs/sources.md` R7, `ROADMAP.md` `vhdx.guid`). The crate holds a
+GUID as the 16 bytes in the file and prints it as `Data1-Data2-Data3-Data4`, with the first three fields little-endian,
+the packet representation of [MS-DTYP] 2.3.4.2. The two region GUIDs the reader compares against matched in all seven
+real files. No differencing, fixed or Hyper-V-written image was read.
 
 ## Hostile-input stance
 
@@ -66,7 +63,7 @@ specification states or that is a named, lowerable limit (`OpenOptions`, `Limits
 virtual disk is a lazy plan of extents, so a 64 TB zero range is one extent, never a buffer. The log overlay, the parent
 chain depth and the file length have caps. Truncating a valid image at every structure boundary and flipping the bytes
 of its small structures never panics (`vhdx.hostile.truncate`), and the lint test greps `src/` for I/O, clocks and
-randomness. The sweep is not exhaustive over the BAT or the payload, and the allocation claim is the open row above.
+randomness. The sweep is not exhaustive over the BAT or the payload, and the allocation claim is measured by `vhdkit-allocprobe` (`vhdx.hostile.alloc`).
 
 ## Using it
 

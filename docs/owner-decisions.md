@@ -137,8 +137,8 @@ that may change are then frozen under semver.
 **21. Patents (D7).** Whether a Microsoft promise covers [MS-VHDX] was not checked (`ROADMAP.md` D7). Options: check
 before publishing; ignore. Recommended: check before item 20. Cost: only relevant if published.
 
-**22. Merge or push the `vhdkit-cli` branch.** `vhdkit-cli` is 14 commits ahead of `main` (`main` at d952a7d); nothing
-is pushed. Options: merge into `main` locally; push both; keep as is. Recommended: merge into `main` locally after
+**22. Merge or push the `vhdkit-cli` branch.** `vhdkit-cli` is about 38 commits ahead of `main` (`main` at d952a7d); the branch was
+pushed to origin on 2026-12-03, `main` was not touched. Options: merge into `main` locally; push both; keep as is. Recommended: merge into `main` locally after
 you read this page, push when the CI leg in item 23 is decided. Cost: leaving it split means the CLI, the
 `inspect` rows and later fixes are on a branch only.
 

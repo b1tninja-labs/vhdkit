@@ -44,8 +44,21 @@ struct FileSource {
     len: u64,
 }
 
+#[cfg(not(any(windows, unix)))]
+compile_error!(
+    "vhdkit-cli reads by position and supports only Windows (seek_read) and Unix (read_at) targets"
+);
+
 impl FileSource {
     fn open(path: &str) -> std::io::Result<Self> {
+        // Look before opening: `metadata` follows symlinks and does not open the path, so a FIFO or
+        // a device node is refused here instead of blocking in `open` on Unix. A race remains (the
+        // path may be swapped for a FIFO between this check and the open); without a dependency or
+        // `unsafe` the file cannot be opened with `O_NONBLOCK`, and the internal deadline is the
+        // backstop for that window. The check on the opened handle below stays.
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(windows)]

@@ -27,6 +27,7 @@
 //! * Bytes of the extended file that no descriptor wrote read as zeros.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::crc32c::Crc32c;
@@ -316,11 +317,24 @@ impl Op {
     }
 }
 
+/// A stretch of one replayed write that no later write covers.
+#[derive(Clone, Copy, Debug)]
+struct Segment {
+    len: u64,
+    /// Index into `Overlay::ops`.
+    op: usize,
+    /// How far into the write the stretch starts.
+    skip: u64,
+}
+
 /// The result of replaying the active sequence: writes held in memory, in replay order, and the
 /// length the file is extended to. The image itself is never changed.
 #[derive(Clone, Debug)]
 pub struct Overlay {
     ops: Vec<Op>,
+    /// The visible part of the writes: disjoint segments by start offset, later writes having cut
+    /// earlier ones, so a read looks at the segments it touches and not at every write.
+    segments: BTreeMap<u64, Segment>,
     virtual_len: u64,
     entries: u64,
     head_sequence_number: u64,
@@ -394,19 +408,26 @@ impl<S: ByteSource + ?Sized> ByteSource for Replayed<'_, S> {
             self.base.read_at(offset, &mut buf[..from_base])?;
         }
         buf[from_base..].fill(0);
-        for op in &self.overlay.ops {
-            let start = op.offset().max(offset);
-            // `op.offset() + op.len()` was checked at replay.
-            let stop = (op.offset() + op.len()).min(end);
+        // The segment that starts at or before `offset` may reach into the range.
+        let from = self
+            .overlay
+            .segments
+            .range(..=offset)
+            .next_back()
+            .map_or(offset, |(&k, _)| k);
+        for (&at, seg) in self.overlay.segments.range(from..end) {
+            // `at + len` was checked at replay.
+            let start = at.max(offset);
+            let stop = (at + seg.len).min(end);
             if start >= stop {
                 continue;
             }
             let dst = &mut buf[to_usize(start - offset)?..to_usize(stop - offset)?];
-            match op {
+            match &self.overlay.ops[seg.op] {
                 Op::Zero { .. } => dst.fill(0),
-                Op::Data { offset: o, bytes } => {
-                    let from = to_usize(start - o)?;
-                    dst.copy_from_slice(&bytes[from..from + dst.len()]);
+                Op::Data { bytes, .. } => {
+                    let first = to_usize(seg.skip + (start - at))?;
+                    dst.copy_from_slice(&bytes[first..first + dst.len()]);
                 }
             }
         }
@@ -458,6 +479,7 @@ pub fn replay<S: ByteSource + ?Sized>(
     }
     let mut overlay = Overlay {
         ops: Vec::new(),
+        segments: BTreeMap::new(),
         virtual_len: source.len().max(active.head.last_file_offset),
         entries: 0,
         head_sequence_number: active.head.sequence_number,
@@ -495,8 +517,59 @@ impl Overlay {
             return Err(Error::Limit("replayed file length"));
         }
         self.virtual_len = self.virtual_len.max(end);
+        let start = op.offset();
         self.ops.push(op);
+        self.cover(start, end, self.ops.len() - 1);
         Ok(())
+    }
+
+    /// Make write `op`, which covers `start..end`, the visible one there: cut every segment it
+    /// overlaps. Each write adds at most two segments, so the work is amortised.
+    fn cover(&mut self, start: u64, end: u64, op: usize) {
+        if start == end {
+            return;
+        }
+        let from = self
+            .segments
+            .range(..=start)
+            .next_back()
+            .map_or(start, |(&k, _)| k);
+        let hit: Vec<(u64, Segment)> = self
+            .segments
+            .range(from..end)
+            .filter(|&(&k, s)| k + s.len > start)
+            .map(|(&k, &s)| (k, s))
+            .collect();
+        for (k, s) in hit {
+            self.segments.remove(&k);
+            if k < start {
+                self.segments.insert(
+                    k,
+                    Segment {
+                        len: start - k,
+                        ..s
+                    },
+                );
+            }
+            if k + s.len > end {
+                self.segments.insert(
+                    end,
+                    Segment {
+                        len: k + s.len - end,
+                        op: s.op,
+                        skip: s.skip + (end - k),
+                    },
+                );
+            }
+        }
+        self.segments.insert(
+            start,
+            Segment {
+                len: end - start,
+                op,
+                skip: 0,
+            },
+        );
     }
 }
 

@@ -527,3 +527,33 @@ fn strings_sharing_bytes_are_capped_at_the_item_length() {
     }
     assert!(matches!(ParentLocator::parse(&v), Err(Error::Limit(_))));
 }
+
+/// Tens of thousands of distinct one-character keys are legal within the item cap; the check for a
+/// repeated key must not compare every key with every earlier one (quadratic work from a 16-bit
+/// count). The bound is generous: the sorted check takes milliseconds, the pairwise one many seconds.
+#[test]
+fn many_distinct_keys_are_checked_in_near_linear_time() {
+    let count = 50_000usize;
+    let table = 20 + 12 * count;
+    let mut v = vec![0u8; table];
+    v[..16].copy_from_slice(&TYPE_VHDX);
+    v[18..20].copy_from_slice(&u16::try_from(count).unwrap().to_le_bytes());
+    let value = table;
+    v.extend_from_slice(&[0x61, 0]);
+    let keys = v.len();
+    for i in 0..count {
+        // Units 1 to 50,000: distinct, below the surrogates, no NUL.
+        let unit = u16::try_from(i + 1).unwrap();
+        v.extend_from_slice(&unit.to_le_bytes());
+        let at = 20 + 12 * i;
+        v[at..at + 4].copy_from_slice(&u32::try_from(keys + 2 * i).unwrap().to_le_bytes());
+        v[at + 4..at + 8].copy_from_slice(&u32::try_from(value).unwrap().to_le_bytes());
+        v[at + 8..at + 10].copy_from_slice(&2u16.to_le_bytes());
+        v[at + 10..at + 12].copy_from_slice(&2u16.to_le_bytes());
+    }
+    let start = std::time::Instant::now();
+    let parsed = ParentLocator::parse(&v);
+    let took = start.elapsed();
+    assert!(parsed.is_ok(), "{parsed:?}");
+    assert!(took.as_secs_f64() < 2.0, "parse took {took:?}");
+}

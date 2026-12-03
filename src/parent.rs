@@ -108,10 +108,13 @@ impl ParentLocator {
             }
             let key = string_at(item, key_offset, key_length)?;
             let value = string_at(item, value_offset, value_length)?;
-            if entries.iter().any(|p| p.key == key) {
-                return Err(Error::Invalid("duplicate parent locator key"));
-            }
             entries.push(Entry { key, value });
+        }
+        // Sort and compare neighbours: a pairwise check over a 16-bit count is quadratic.
+        let mut keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+        keys.sort_unstable();
+        if keys.windows(2).any(|w| w[0] == w[1]) {
+            return Err(Error::Invalid("duplicate parent locator key"));
         }
         Ok(Self { entries })
     }

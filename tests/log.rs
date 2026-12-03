@@ -737,3 +737,90 @@ fn overlay_cap_enforced() {
     let img = image_with(&[(0, wrap)]);
     assert!(run(&img, &h).is_err());
 }
+
+/// Overlapping writes of both kinds, in every order of cutting (a zero range inside a sector, a
+/// sector across the edge of a range, a range over several sectors), read back in odd-sized pieces,
+/// must equal the writes applied one after another to a plain copy.
+#[test]
+fn overlapping_writes_read_as_applied_in_order() {
+    let base = 2 * MIB;
+    let descs = vec![
+        data_at(base, 1),
+        data_at(base + 4096, 2),
+        data_at(base + 8192, 3),
+        D::Zero {
+            offset: base + 4096,
+            len: 8192,
+        },
+        data_at(base + 8192, 4),
+        D::Zero {
+            offset: base,
+            len: 4096,
+        },
+        data_at(base, 5),
+        data_at(base + 16384, 6),
+        D::Zero {
+            offset: base + 12288,
+            len: 16384,
+        },
+        data_at(base + 20480, 7),
+    ];
+    let mut img = image_with(&[(0, E::new(1, 0, descs.clone()))]);
+    let b = usize::try_from(base).unwrap();
+    let mut model = img.clone();
+    model.resize(b + 8 * 4096, 0);
+    img[b..b + 8 * 4096].fill(0xEE);
+    model[b..b + 8 * 4096].fill(0xEE);
+    for d in &descs {
+        match d {
+            D::Zero { offset, len } => {
+                let at = usize::try_from(*offset).unwrap();
+                model[at..at + usize::try_from(*len).unwrap()].fill(0);
+            }
+            D::Data { offset, payload } => {
+                let at = usize::try_from(*offset).unwrap();
+                model[at..at + 4096].copy_from_slice(payload);
+            }
+        }
+    }
+    let ov = run(&img, &header(guid(7))).unwrap().unwrap();
+    let over = ov.over(&img[..]);
+    for step in [1usize, 7, 1000, 4095, 4097, 12345] {
+        let mut at = b - 100;
+        while at + step <= b + 8 * 4096 {
+            let mut buf = vec![0u8; step];
+            over.read_at(at as u64, &mut buf).unwrap();
+            assert_eq!(buf, model[at..at + step], "step {step} at {at}");
+            at += step;
+        }
+    }
+}
+
+/// A read through the overlay must not walk every replayed write: a 1 MB log holds about 30,000
+/// zero descriptors, and the cost of one small read is then a product of two file-controlled numbers
+/// (writes times reads) unless the overlay is indexed. The bound is generous: indexed, the reads take
+/// milliseconds; scanning every write for each read takes many seconds.
+#[test]
+fn reads_through_many_writes_do_not_scan_every_write() {
+    let n = 30_000u64;
+    let descs: Vec<D> = (0..n)
+        .map(|i| D::Zero {
+            offset: 2 * MIB + i * 4096,
+            len: 4096,
+        })
+        .collect();
+    let mut img = image_with(&[(0, E::new(1, 0, descs))]);
+    img[usize::try_from(2 * MIB).unwrap() + 4096..][..4096].fill(0xEE);
+    let ov = run(&img, &header(guid(7))).unwrap().unwrap();
+    assert_eq!(ov.write_count(), 30_000);
+    let over = ov.over(&img[..]);
+    let start = std::time::Instant::now();
+    let mut buf = [0u8; 8];
+    for i in 0..50_000u64 {
+        over.read_at(2 * MIB + (i % n) * 4096 + 8, &mut buf)
+            .unwrap();
+        assert_eq!(buf, [0; 8]);
+    }
+    let took = start.elapsed();
+    assert!(took.as_secs_f64() < 2.0, "50,000 reads took {took:?}");
+}

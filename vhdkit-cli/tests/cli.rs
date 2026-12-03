@@ -1081,6 +1081,36 @@ fn a_file_held_open_for_read_write_and_delete_can_still_be_inspected() {
     assert_eq!(r.code, 0, "{}", r.stdout);
 }
 
+/// Found by an independent review: `std::env::args()` panics on a non-Unicode argument, outside the
+/// panic handler, so the process exited 101 with no JSON.
+#[test]
+fn a_non_unicode_argument_is_a_usage_error_with_json() {
+    #[cfg(windows)]
+    let bad = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0x62, 0xD800, 0x78])
+    };
+    #[cfg(unix)]
+    let bad = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![b'b', 0xFF, b'x'])
+    };
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_vhdkit-cli"))
+        .arg("inspect")
+        .arg(&bad)
+        .output()
+        .unwrap();
+    let r = Run {
+        code: out.status.code().unwrap(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        elapsed: Duration::ZERO,
+    };
+    check_contract(&r);
+    assert_eq!(r.code, 4, "{}", r.stdout);
+    assert_eq!(kind_of(&r), "usage");
+}
+
 #[cfg(windows)]
 #[test]
 fn a_read_error_after_a_successful_open_is_io_exit_4() {

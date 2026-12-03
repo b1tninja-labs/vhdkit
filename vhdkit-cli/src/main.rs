@@ -353,10 +353,25 @@ fn finish(line: &str, code: u8) -> ! {
     std::process::exit(i32::from(code));
 }
 
+/// One short line on stderr. A closed or broken stderr must not stop the JSON on stdout, which
+/// `eprintln!` would (it panics when the write fails).
+fn diagnostic(message: &str) {
+    let _ = writeln!(std::io::stderr(), "vhdkit-cli: {message}");
+}
+
 fn main() -> ExitCode {
     // No panic message on stdout, and a short one on stderr.
-    std::panic::set_hook(Box::new(|_| eprintln!("vhdkit-cli: internal error")));
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::panic::set_hook(Box::new(|_| diagnostic("internal error")));
+    // `args()` would panic on a non-Unicode argument, outside the handler below; report it instead.
+    let Ok(args) = std::env::args_os()
+        .skip(1)
+        .map(std::ffi::OsString::into_string)
+        .collect::<Result<Vec<String>, _>>()
+    else {
+        let f = Failure::usage("an argument is not valid Unicode");
+        diagnostic(&f.message);
+        finish(&render_failure(&f), f.code)
+    };
     std::thread::spawn(|| {
         std::thread::sleep(deadline());
         let f = Failure {
@@ -369,7 +384,7 @@ fn main() -> ExitCode {
     match std::panic::catch_unwind(|| run(&args)) {
         Ok(Ok(line)) => finish(&line, 0),
         Ok(Err(f)) => {
-            eprintln!("vhdkit-cli: {}", f.message);
+            diagnostic(&f.message);
             finish(&render_failure(&f), f.code)
         }
         Err(_) => {

@@ -3,8 +3,8 @@
 //! [MS-VHDX] calls these fields "a GUID in binary form" (2.2.3.2) and never states a byte order. This
 //! crate stores the 16 bytes exactly as they sit in the file and converts to and from the textual form
 //! with the packet representation of [MS-DTYP] 2.3.4.2: `Data1`, `Data2` and `Data3` little-endian,
-//! the eight `Data4` bytes in order. That choice is **unverified against a real image** (see
-//! `docs/sources.md`); the raw bytes are always available through [`Guid::as_bytes`].
+//! the eight `Data4` bytes in order. That choice was confirmed against seven real images on
+//! 2026-12-03 (`docs/sources.md`, "Real-image check"); the raw bytes are always available through [`Guid::as_bytes`].
 
 use core::fmt;
 use core::str::FromStr;

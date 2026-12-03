@@ -7,7 +7,7 @@ record. Answer by number, for example "1 run it, 2 keep, 3 256 MiB, rest keep".
 
 ## A. Needs something from you (not just a yes)
 
-**1. GUID byte order is unverified (R7, D9).** What: [MS-VHDX] never states how a GUID is stored; the crate assumes
+**1. GUID byte order: CLOSED 2026-12-03 on seven real images (R7, D9; `docs/sources.md`, "Real-image check"). Original text follows.** What: [MS-VHDX] never states how a GUID is stored; the crate assumes
 the [MS-DTYP] packet form (first three fields little-endian) (`src/guid.rs:6`, `docs/sources.md:117`,
 `ROADMAP.md` `vhdx.guid`). Options: (a) confirm with one real VHDX (steps below); (b) leave it unverified.
 Recommended: (a), five minutes. Cost if wrong and never checked: every printed GUID (`vhdkit-cli` output, Virtual

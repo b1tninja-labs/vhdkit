@@ -66,9 +66,8 @@ The message names a structure or a failure (`truncated image`, `bytes read over 
 
 A GUID is printed lowercase in the 8-4-4-4-12 form, with the first three fields read little-endian from the file (the
 [MS-DTYP] 2.3.4.2 packet representation). [MS-VHDX] does not state its GUID byte order (`docs/sources.md` R7), so the
-text of `virtual_disk_id`, `data_write_guid`, `file_write_guid`, `parent_linkage` and `parent_linkage2` is **an
-assumption no real image has confirmed** (`ROADMAP.md`, `vhdx.guid`, D9). Treat those identities as unverified until
-one does.
+text of `virtual_disk_id`, `data_write_guid`, `file_write_guid`, `parent_linkage` and `parent_linkage2` was
+confirmed against seven real images on 2026-12-03 (`docs/sources.md`, "Real-image check"; `ROADMAP.md`, `vhdx.guid`).
 
 ## Example
 

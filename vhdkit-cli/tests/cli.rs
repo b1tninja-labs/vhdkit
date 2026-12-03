@@ -3,7 +3,7 @@
 //! `docs/sources.md` R1 to R6, R8, R12), none is from a real image. The JSON is checked by
 //! substring and by a small strict line checker, since the crate has no JSON dependency.
 
-#![allow(clippy::unreadable_literal)]
+#![allow(clippy::unreadable_literal, clippy::too_many_lines)]
 
 #[path = "../../tests/common/mod.rs"]
 mod common;
@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use common::{ImageBuilder, MB, braced, locator};
+use vhdkit::Guid;
 
 struct Run {
     code: i32,
@@ -273,4 +274,579 @@ fn truncation_and_bitflip_sweep_keeps_the_contract() {
         }
     }
     let _ = std::fs::remove_file(&path);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Adversarial cases: hostile images built by raw patching of a valid derived image, each run at
+// three read budgets. Contract per run: exit code in {0, 2, 3, 4}, exactly one JSON line, no panic
+// report, `bytes_read` within the budget, and a bounded wall-clock time. Peak memory cannot be
+// measured here (no `unsafe`, no OS API): set `VHDKIT_CLI_KEEP_DIR` to keep every hostile image
+// and measure the child's peak working set with an external script.
+// ---------------------------------------------------------------------------------------------
+
+const REGION_TABLES: [usize; 2] = [196_608, 262_144];
+const HEADERS: [usize; 2] = [65_536, 131_072];
+
+fn put32(b: &mut [u8], at: usize, v: u32) {
+    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put64(b: &mut [u8], at: usize, v: u64) {
+    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Recompute the CRC-32C of `img[start..start + len]` into the word at `start + 4`.
+fn reseal(img: &mut [u8], start: usize, len: usize) {
+    put32(img, start + 4, 0);
+    let crc = vhdkit::crc32c::checksum(&img[start..start + len]);
+    put32(img, start + 4, crc);
+}
+
+/// Patch both region table copies with `f` (given the table bytes) and reseal each.
+fn patch_tables(img: &mut [u8], f: impl Fn(&mut [u8])) {
+    for at in REGION_TABLES {
+        f(&mut img[at..at + 65_536]);
+        reseal(img, at, 65_536);
+    }
+}
+
+/// Patch both headers with `f` and reseal each.
+fn patch_headers(img: &mut [u8], f: impl Fn(&mut [u8])) {
+    for at in HEADERS {
+        f(&mut img[at..at + 4096]);
+        reseal(img, at, 4096);
+    }
+}
+
+fn region_entry(t: &mut [u8], i: usize, guid: [u8; 16], offset: u64, length: u32, required: u32) {
+    let at = 16 + 32 * i;
+    t[at..at + 16].copy_from_slice(&guid);
+    put64(t, at + 16, offset);
+    put32(t, at + 24, length);
+    put32(t, at + 28, required);
+}
+
+fn bytes_read(r: &Run) -> Option<u64> {
+    r.stdout
+        .rsplit_once("\"bytes_read\":")
+        .and_then(|(_, n)| n.trim_end_matches(['}', '\n']).parse().ok())
+}
+
+/// Run `img` at three budgets, check the contract on each, and return the default-budget run.
+fn hostile(name: &str, img: &[u8]) -> Run {
+    if let Some(dir) = std::env::var_os("VHDKIT_CLI_KEEP_DIR") {
+        std::fs::write(PathBuf::from(dir).join(name), img).unwrap();
+    }
+    let mut last = None;
+    for budget in [Some("1000"), Some("100000"), None] {
+        let extra: Vec<&str> = budget.map_or(vec![], |b| vec!["--max-bytes", b]);
+        let started = std::time::Instant::now();
+        let r = inspect_bytes(name, img, &extra);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "{name}: slow"
+        );
+        check_contract(&r);
+        let cap: u64 = budget.map_or(8 << 20, |b| b.parse().unwrap());
+        if let Some(n) = bytes_read(&r) {
+            assert!(n <= cap, "{name}: read {n} over {cap}");
+        }
+        if budget == Some("1000") {
+            // Nothing sane fits in 1000 bytes: a limit, or an earlier invalid structure.
+            assert!(r.code == 2 || r.code == 3, "{name}: {}", r.stdout);
+        }
+        last = Some(r);
+    }
+    last.unwrap()
+}
+
+fn base() -> ImageBuilder {
+    ImageBuilder::new(4 * MB, 1 << 20, 512)
+}
+
+fn kind_of(r: &Run) -> &str {
+    r.stdout
+        .split_once("\"kind\":\"")
+        .map_or("", |(_, s)| s.split('"').next().unwrap())
+}
+
+#[test]
+fn hostile_region_table_counts_and_extents() {
+    let b = base();
+    let good = b.build();
+    let (bat_off, meta_off) = (b.bat_offset(), b.metadata_offset());
+    let guid_n = |n: u32| {
+        let mut g = [0xEE; 16];
+        g[..4].copy_from_slice(&n.to_le_bytes());
+        g
+    };
+    let known = |t: &mut [u8]| {
+        region_entry(t, 0, *Guid::REGION_BAT.as_bytes(), bat_off, 1 << 20, 1);
+        region_entry(
+            t,
+            1,
+            *Guid::REGION_METADATA.as_bytes(),
+            meta_off,
+            1 << 20,
+            1,
+        );
+    };
+    // 2047 entries (the cap), the rest optional unknown regions far beyond the end of the file.
+    let mut img = good.clone();
+    patch_tables(&mut img, |t| {
+        known(t);
+        put32(t, 8, 2047);
+        for i in 2..2047u32 {
+            region_entry(
+                t,
+                i as usize,
+                guid_n(i),
+                (u64::from(i) + 8) << 20,
+                1 << 20,
+                0,
+            );
+        }
+    });
+    let r = hostile("region-2047-optional.vhdx", &img);
+    assert!(matches!(r.code, 0 | 2), "{}", r.stdout);
+
+    // The same, every extra region required: unsupported, exit 2.
+    patch_tables(&mut img, |t| {
+        for i in 2..2047u32 {
+            region_entry(
+                t,
+                i as usize,
+                guid_n(i),
+                (u64::from(i) + 8) << 20,
+                1 << 20,
+                1,
+            );
+        }
+    });
+    assert_eq!(hostile("region-2047-required.vhdx", &img).code, 2);
+
+    // Over the cap: a limit, whatever the count, and nothing is sized from it.
+    for (n, count) in [2048u32, 65_535, 0x8000_0000, u32::MAX]
+        .into_iter()
+        .enumerate()
+    {
+        let mut img = good.clone();
+        patch_tables(&mut img, |t| put32(t, 8, count));
+        let r = hostile(&format!("region-count-{n}.vhdx"), &img);
+        assert_eq!(r.code, 2, "{count}: {}", r.stdout);
+    }
+
+    // Count of 2047 over zeroed entries: offsets below 1 MB are invalid.
+    let mut img = good.clone();
+    patch_tables(&mut img, |t| put32(t, 8, 2047));
+    assert_eq!(hostile("region-2047-zero.vhdx", &img).code, 2);
+
+    // Overlap: both regions at the same place; BAT inside the metadata region.
+    for (n, (bo, mo)) in [
+        (bat_off, bat_off),
+        (meta_off, meta_off),
+        (bat_off, bat_off + (1 << 20)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut img = good.clone();
+        patch_tables(&mut img, |t| {
+            region_entry(t, 0, *Guid::REGION_BAT.as_bytes(), bo, 1 << 20, 1);
+            region_entry(t, 1, *Guid::REGION_METADATA.as_bytes(), mo, 1 << 20, 1);
+        });
+        let r = hostile(&format!("region-overlap-{n}.vhdx"), &img);
+        assert!(matches!(r.code, 0 | 2), "{n}: {}", r.stdout);
+    }
+    // An unknown optional region over the metadata region.
+    let mut img = good.clone();
+    patch_tables(&mut img, |t| {
+        known(t);
+        put32(t, 8, 3);
+        region_entry(t, 2, guid_n(1), meta_off, 1 << 20, 0);
+    });
+    assert_eq!(hostile("region-overlap-unknown.vhdx", &img).code, 2);
+
+    // Beyond the end of the file, at the top of the address space, with wrapping extents.
+    for (n, (bo, bl, mo, ml)) in [
+        (1u64 << 40, 1u32 << 20, meta_off, 1u32 << 20),
+        (bat_off, 0xFFF0_0000, meta_off, 1 << 20),
+        (bat_off, 1 << 20, 1 << 40, 1 << 20),
+        (bat_off, 1 << 20, meta_off, 0xFFF0_0000),
+        (0xFFFF_FFFF_FFF0_0000, 0xFFF0_0000, meta_off, 1 << 20),
+        (bat_off, 1 << 20, 0xFFFF_FFFF_FFF0_0000, 1 << 20),
+        (bat_off, 0, meta_off, 1 << 20),
+        (bat_off + 1, 1 << 20, meta_off, 1 << 20),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut img = good.clone();
+        patch_tables(&mut img, |t| {
+            region_entry(t, 0, *Guid::REGION_BAT.as_bytes(), bo, bl, 1);
+            region_entry(t, 1, *Guid::REGION_METADATA.as_bytes(), mo, ml, 1);
+        });
+        let r = hostile(&format!("region-extent-{n}.vhdx"), &img);
+        // A metadata region claimed past the end of the file is not itself refused (nothing is sized
+        // from it, every item read is checked against the file); a BAT region is.
+        let allowed: &[i32] = if n == 3 { &[0, 2] } else { &[2] };
+        assert!(allowed.contains(&r.code), "{n}: {}", r.stdout);
+    }
+}
+
+#[test]
+fn hostile_metadata_table() {
+    let b = base();
+    let good = b.build();
+    let m = usize::try_from(b.metadata_offset()).unwrap();
+    let entry = |img: &mut [u8], i: usize, id: [u8; 16], off: u32, len: u32, flags: u32| {
+        let at = m + 32 + 32 * i;
+        img[at..at + 16].copy_from_slice(&id);
+        put32(img, at + 16, off);
+        put32(img, at + 20, len);
+        put32(img, at + 24, flags);
+        put32(img, at + 28, 0);
+    };
+    let uniq = |n: u32| {
+        let mut g = [0xAB; 16];
+        g[..4].copy_from_slice(&n.to_le_bytes());
+        g
+    };
+    // Counts at the cap and over it. Over the cap is a limit; at the cap with empty system items
+    // is well formed, and must not cost more than the table.
+    for (n, count) in [2047u16, 2048, 4096, 65_535].into_iter().enumerate() {
+        let mut img = good.clone();
+        img[m + 10..m + 12].copy_from_slice(&count.to_le_bytes());
+        for i in 6..usize::from(count.min(2047)) {
+            entry(&mut img, i, uniq(u32::try_from(i).unwrap()), 0, 0, 0);
+        }
+        let r = hostile(&format!("meta-count-{n}.vhdx"), &img);
+        if count > 2047 {
+            assert_eq!(r.code, 3, "{count}: {}", r.stdout);
+        } else {
+            assert!(matches!(r.code, 0 | 2), "{count}: {}", r.stdout);
+        }
+    }
+    // 2047 unique user entries: more than 1024 users is a limit.
+    let mut img = good.clone();
+    img[m + 10..m + 12].copy_from_slice(&2047u16.to_le_bytes());
+    for i in 6..2047usize {
+        entry(&mut img, i, uniq(u32::try_from(i).unwrap()), 0, 0, 1);
+    }
+    assert_eq!(hostile("meta-users.vhdx", &img).code, 3);
+    // 2047 entries, each a 1 MB item at the same place: overlap or out of region, never a read.
+    let mut img = good.clone();
+    img[m + 10..m + 12].copy_from_slice(&2047u16.to_le_bytes());
+    for i in 6..2047usize {
+        entry(
+            &mut img,
+            i,
+            uniq(u32::try_from(i).unwrap()),
+            65_536,
+            1 << 20,
+            0,
+        );
+    }
+    assert_eq!(hostile("meta-overlap-1mb.vhdx", &img).code, 2);
+    // Absurd item lengths and offsets on the known items.
+    for (n, (off, len)) in [
+        (65_536u32, u32::MAX),
+        (u32::MAX, 8),
+        (u32::MAX, u32::MAX),
+        (65_536, (1 << 20) + 1),
+        (1 << 20, 8),
+        (65_535, 8),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for item in 0..5usize {
+            let mut img = good.clone();
+            let at = m + 32 + 32 * item;
+            put32(&mut img, at + 16, off);
+            put32(&mut img, at + 20, len);
+            let r = hostile(&format!("meta-item-{item}-{n}.vhdx"), &img);
+            assert!(matches!(r.code, 2 | 3), "{item} {n}: {}", r.stdout);
+        }
+    }
+}
+
+#[test]
+fn hostile_log_fields_are_never_followed() {
+    let good = base().build();
+    // A non-zero LogGuid with every kind of absurd log extent: the inspection reports, never reads.
+    for (n, (len, off)) in [
+        (u32::MAX, u64::MAX),
+        (0xFFF0_0000, 1u64 << 62),
+        (0xFFF0_0000, 1 << 20),
+        (1 << 20, 0xFFFF_FFFF_FFF0_0000),
+        (1 << 20, 1 << 20),
+        (1 << 20, 0),
+        (0, 1 << 40),
+        (3, 5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut img = good.clone();
+        patch_headers(&mut img, |h| {
+            h[48..64].copy_from_slice(&[0x5A; 16]);
+            put32(h, 68, len);
+            put64(h, 72, off);
+        });
+        let r = hostile(&format!("log-extent-{n}.vhdx"), &img);
+        assert!(matches!(r.code, 0 | 2), "{n}: {}", r.stdout);
+    }
+    // A garbage log (every byte set, then a plausible `loge` signature with absurd lengths).
+    for (n, fill) in [0xFFu8, 0xA5, 0x00].into_iter().enumerate() {
+        let mut b = base();
+        let mut log = vec![fill; 3 << 20];
+        log[..4].copy_from_slice(b"loge");
+        put32(&mut log, 8, u32::MAX);
+        put32(&mut log, 24, u32::MAX);
+        b.set_log(&log);
+        let r = hostile(&format!("log-garbage-{n}.vhdx"), &b.build());
+        assert!(matches!(r.code, 0 | 2), "{n}: {}", r.stdout);
+        if r.code == 0 {
+            assert!(r.stdout.contains("\"log_pending\":true"));
+        }
+    }
+}
+
+/// Put a hand-built locator item into the metadata region of a differencing image, at 128 KB into
+/// the region (the builder's slots are 4 KB wide) and point the table entry at it.
+fn with_locator(item: &[u8]) -> Vec<u8> {
+    let b = base().differencing(locator(&[
+        ("relative_path", r".\p.vhdx"),
+        ("parent_linkage", &braced(common::guid(1))),
+    ]));
+    let mut img = b.build();
+    let m = usize::try_from(b.metadata_offset()).unwrap();
+    assert!(131_072 + item.len() <= 1 << 20);
+    img[m + 131_072..m + 131_072 + item.len()].copy_from_slice(item);
+    let at = m + 32 + 32 * 5;
+    put32(&mut img, at + 16, 131_072);
+    put32(&mut img, at + 20, u32::try_from(item.len()).unwrap());
+    img
+}
+
+fn locator_header(count: u16) -> Vec<u8> {
+    let mut v = vec![0u8; 20];
+    v[..16].copy_from_slice(vhdkit::Guid::LOCATOR_TYPE_VHDX.as_bytes());
+    v[18..20].copy_from_slice(&count.to_le_bytes());
+    v
+}
+
+fn loc_entry(v: &mut [u8], i: usize, ko: u32, vo: u32, kl: u16, vl: u16) {
+    let at = 20 + 12 * i;
+    put32(v, at, ko);
+    put32(v, at + 4, vo);
+    v[at + 8..at + 10].copy_from_slice(&kl.to_le_bytes());
+    v[at + 10..at + 12].copy_from_slice(&vl.to_le_bytes());
+}
+
+#[test]
+fn hostile_parent_locator_counts_and_offsets() {
+    // The largest item that fits the slot, with the maximum entry count and a table that fills it.
+    for (n, (count, ko, vo, kl, vl)) in [
+        (65_535u16, 0u32, 0u32, 0u16, 0u16),
+        (65_535, u32::MAX, u32::MAX, u16::MAX, u16::MAX),
+        (65_535, 786_460, 786_460, 2, 2),
+        (65_535, 20, 20, 2, 2),
+        (1, u32::MAX, 20, 4, 4),
+        (1, 20, u32::MAX, 4, 4),
+        (1, 4_294_967_294, 4_294_967_294, 65_534, 65_534),
+        (1000, 100, 100, u16::MAX - 1, u16::MAX - 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut v = locator_header(count);
+        v.resize(786_460 + 64, 0x41);
+        for i in 0..usize::from(count) {
+            loc_entry(&mut v, i, ko, vo, kl, vl);
+        }
+        let r = hostile(&format!("locator-count-{n}.vhdx"), &with_locator(&v));
+        assert!(matches!(r.code, 2 | 3), "{n}: {}", r.stdout);
+    }
+    // A count whose table is larger than the item.
+    let mut v = locator_header(65_535);
+    v.resize(4096, 0);
+    let r = hostile("locator-short.vhdx", &with_locator(&v));
+    assert_eq!(r.code, 2, "{}", r.stdout);
+}
+
+/// Many distinct one-character keys, each value the same long string, shared by every entry: the
+/// decoded strings are far larger than the item. Returns the item.
+fn amplifying_locator(count: u16) -> Vec<u8> {
+    let table = 20 + 12 * usize::from(count);
+    let keys = table;
+    let filler = keys + 2 * usize::from(count);
+    let mut v = locator_header(count);
+    v.resize(table, 0);
+    for i in 0..usize::from(count) {
+        // Distinct non-NUL, non-surrogate units.
+        v.extend_from_slice(&(u16::try_from(i).unwrap() + 1).to_le_bytes());
+    }
+    for _ in 0..32_767 {
+        v.extend_from_slice(&0x61u16.to_le_bytes());
+    }
+    for i in 0..usize::from(count) {
+        loc_entry(
+            &mut v,
+            i,
+            u32::try_from(keys + 2 * i).unwrap(),
+            u32::try_from(filler).unwrap(),
+            2,
+            65_534,
+        );
+    }
+    v
+}
+
+#[test]
+fn locator_strings_that_share_bytes_cannot_amplify_memory() {
+    // 3,000 entries x 64 KB of value is ~200 MB of strings from a ~110 KB item; 50,000 entries
+    // would be gigabytes. Both must be refused as a limit, quickly.
+    for (name, count) in [("amp-3000.vhdx", 3_000u16), ("amp-50000.vhdx", 50_000)] {
+        let r = hostile(name, &with_locator(&amplifying_locator(count)));
+        assert_eq!(r.code, 3, "{name}: {}", r.stdout);
+        assert_eq!(kind_of(&r), "limit");
+    }
+}
+
+#[test]
+fn hostile_geometry_does_not_size_the_bat() {
+    let b = base();
+    let good = b.build();
+    let m = usize::try_from(b.metadata_offset()).unwrap();
+    let item = |i: usize| m + 65_536 + 4096 * i;
+    // Virtual size 64 TB, 64 TB + 1 sector, u64::MAX, zero, with block sizes from 1 MB to 256 MB and
+    // both sector sizes: the BAT those would need is far larger than the region and the file.
+    for (n, (size, block, lss)) in [
+        (1u64 << 46, 1u32 << 20, 512u32),
+        (1 << 46, 1 << 20, 4096),
+        (1 << 46, 1 << 28, 512),
+        ((1 << 46) + 512, 1 << 20, 512),
+        (u64::MAX, 1 << 20, 512),
+        (0, 1 << 20, 512),
+        (1 << 46, 1 << 19, 512),
+        (1 << 46, 1 << 29, 512),
+        (1 << 46, 3 << 20, 512),
+        (1 << 46, 0, 512),
+        (1 << 46, u32::MAX, 512),
+        (1 << 46, 1 << 20, 0),
+        (1 << 46, 1 << 20, u32::MAX),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut img = good.clone();
+        put32(&mut img, item(0), block);
+        put64(&mut img, item(1), size);
+        put32(&mut img, item(3), lss);
+        let r = hostile(&format!("geometry-{n}.vhdx"), &img);
+        assert_eq!(r.code, 2, "{n}: {}", r.stdout);
+    }
+    // The BAT region patched to claim everything the geometry needs, beyond the end of the file.
+    let mut img = good.clone();
+    put64(&mut img, item(1), 1 << 46);
+    patch_tables(&mut img, |t| {
+        region_entry(t, 0, *Guid::REGION_BAT.as_bytes(), 1 << 20, 0xFFF0_0000, 1);
+    });
+    assert_eq!(hostile("geometry-bat-claim.vhdx", &img).code, 2);
+
+    // A legitimate 64 TB disk of 256 MB blocks (a ~2 MB BAT) with every scan cap raised to the
+    // top: the scan is bounded by the entries that exist and by the byte budget.
+    let big = ImageBuilder::new(1 << 46, 1 << 28, 512);
+    let img = big.build();
+    if let Some(dir) = std::env::var_os("VHDKIT_CLI_KEEP_DIR") {
+        std::fs::write(PathBuf::from(dir).join("geometry-64tb-valid.vhdx"), &img).unwrap();
+    }
+    for extra in [
+        vec!["--max-entries", "18446744073709551615"],
+        vec![
+            "--max-bytes",
+            "18446744073709551615",
+            "--max-entries",
+            "18446744073709551615",
+        ],
+        vec!["--max-bytes", "0"],
+        vec![
+            "--max-bytes",
+            "100000",
+            "--max-entries",
+            "18446744073709551615",
+        ],
+    ] {
+        let r = inspect_bytes("geometry-64tb.vhdx", &img, &extra);
+        check_contract(&r);
+        assert!(matches!(r.code, 0 | 3), "{extra:?}: {}", r.stdout);
+        if let (Some(n), Some(i)) = (
+            bytes_read(&r),
+            extra.iter().position(|a| *a == "--max-bytes"),
+        ) {
+            assert!(n <= extra[i + 1].parse::<u64>().unwrap());
+        }
+    }
+}
+
+#[test]
+fn truncation_at_every_structure_boundary() {
+    let diff = base()
+        .differencing(locator(&[
+            ("relative_path", r".\p.vhdx"),
+            ("parent_linkage", &braced(common::guid(1))),
+        ]))
+        .build();
+    let plain = base().build();
+    let b = base();
+    let m = usize::try_from(b.metadata_offset()).unwrap();
+    let mut starts = vec![
+        0usize,
+        8,
+        520,
+        65_536,
+        65_536 + 4096,
+        131_072,
+        131_072 + 4096,
+        196_608,
+        196_608 + 16,
+        196_608 + 48,
+        262_144,
+        262_144 + 48,
+        262_144 + 65_536,
+        1 << 20,
+        (1 << 20) + 8,
+        (1 << 20) + (1 << 19),
+        m,
+        m + 32,
+        m + 32 + 192,
+        m + 65_536,
+        m + 65_536 + 8,
+    ];
+    for i in 0..6 {
+        starts.push(m + 65_536 + 4096 * i);
+        starts.push(m + 65_536 + 4096 * i + 4);
+    }
+    starts.extend([m + (1 << 20), m + (1 << 20) - 1, plain.len() - 1]);
+    for (tag, image) in [("plain", &plain), ("diff", &diff)] {
+        for s in &starts {
+            for cut in [s.saturating_sub(1), *s, s + 1] {
+                if cut < image.len() {
+                    let r = hostile(&format!("trunc-{tag}-{cut}.vhdx"), &image[..cut]);
+                    // Past the last item inspect reads (the last known item of the plain image ends
+                    // 81,924 into the region; the short locator of the other 86,200) the cut still
+                    // holds everything it needs.
+                    let end = if tag == "plain" { 81_924 } else { 86_200 };
+                    let whole = cut >= m + end;
+                    assert!(
+                        r.code == 2 || (whole && r.code == 0),
+                        "{tag} {cut}: {}",
+                        r.stdout
+                    );
+                }
+            }
+        }
+    }
 }

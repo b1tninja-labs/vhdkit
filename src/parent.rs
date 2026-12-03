@@ -91,6 +91,10 @@ impl ParentLocator {
             return Err(Error::Invalid("parent locator entry table"));
         }
         let mut entries: Vec<Entry> = Vec::with_capacity(count);
+        // Entries may point at the same bytes, so a small item could decode into gigabytes of
+        // strings. Strings that do not overlap total at most the item, so the sum of the lengths is
+        // capped at the item length: an honest locator never reaches it, a hostile one gets a limit.
+        let mut string_bytes = 0usize;
         for i in 0..count {
             let at = HEADER_SIZE + i * ENTRY_SIZE;
             let e = &item[at..at + ENTRY_SIZE];
@@ -98,6 +102,10 @@ impl ParentLocator {
             let value_offset = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
             let key_length = u16::from_le_bytes([e[8], e[9]]);
             let value_length = u16::from_le_bytes([e[10], e[11]]);
+            string_bytes += usize::from(key_length) + usize::from(value_length);
+            if string_bytes > item.len() {
+                return Err(Error::Limit("parent locator string bytes"));
+            }
             let key = string_at(item, key_offset, key_length)?;
             let value = string_at(item, value_offset, value_length)?;
             if entries.iter().any(|p| p.key == key) {

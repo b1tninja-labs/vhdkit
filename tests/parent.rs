@@ -503,3 +503,27 @@ mod chain {
         assert_eq!(kinds, [Relative, Volume, AbsoluteWin32]);
     }
 }
+
+/// Entries whose strings share the same bytes decode into far more than the item holds; the sum of
+/// the string lengths is capped at the item length (a limit, not an allocation of that size).
+#[test]
+fn strings_sharing_bytes_are_capped_at_the_item_length() {
+    let count = 3000usize;
+    let table = 20 + 12 * count;
+    let mut v = vec![0u8; table];
+    v[..16].copy_from_slice(&TYPE_VHDX);
+    v[18..20].copy_from_slice(&u16::try_from(count).unwrap().to_le_bytes());
+    for i in 0..count {
+        v.extend_from_slice(&(u16::try_from(i).unwrap() + 1).to_le_bytes());
+    }
+    let filler = v.len();
+    v.extend(std::iter::repeat_n([0x61u8, 0], 32_767).flatten());
+    for i in 0..count {
+        let at = 20 + 12 * i;
+        v[at..at + 4].copy_from_slice(&u32::try_from(table + 2 * i).unwrap().to_le_bytes());
+        v[at + 4..at + 8].copy_from_slice(&u32::try_from(filler).unwrap().to_le_bytes());
+        v[at + 8..at + 10].copy_from_slice(&2u16.to_le_bytes());
+        v[at + 10..at + 12].copy_from_slice(&65_534u16.to_le_bytes());
+    }
+    assert!(matches!(ParentLocator::parse(&v), Err(Error::Limit(_))));
+}

@@ -225,6 +225,27 @@ fn entry_with_bad_checksum_rejected() {
 }
 
 #[test]
+fn checksum_covers_the_whole_entry_including_unused_descriptor_space() {
+    // 2.3.1.1: the CRC-32C is "computed over the entire entry" (EntryLength bytes). A byte in the
+    // descriptor sector past the last used descriptor slot changes nothing else, so only the
+    // checksum can refuse it.
+    let h = header(guid(7));
+    let e = E::new(1, 0, vec![data_at(3 * MIB, 1)]);
+    for flip in [64 + 32, 3000, 4095] {
+        let mut img = image_with(&[(0, e.clone())]);
+        img[LOG_OFF + flip] ^= 1;
+        assert!(
+            matches!(run(&img, &h), Err(Error::Corrupt(_))),
+            "flip {flip}"
+        );
+    }
+    // Bytes after the entry's EntryLength are not part of it.
+    let mut img = image_with(&[(0, e)]);
+    img[LOG_OFF + 2 * 4096 + 17] ^= 1;
+    assert!(run(&img, &h).unwrap().is_some());
+}
+
+#[test]
 fn guid_mismatch_entry_invalid() {
     let mut e = E::new(1, 0, vec![data_at(3 * MIB, 1)]);
     e.guid = guid(8);

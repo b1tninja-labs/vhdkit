@@ -513,8 +513,9 @@ fn hostile_metadata_table() {
         g[..4].copy_from_slice(&n.to_le_bytes());
         g
     };
-    // Counts at the cap and over it. Over the cap is a limit; at the cap with empty system items
-    // is well formed, and must not cost more than the table.
+    // Counts at the cap and over it. Over the cap is invalid by 2.6.1.1 ("must be less than or
+    // equal to 2,047"), exit 2 as for the region table; at the cap with empty system items is well
+    // formed, and must not cost more than the table.
     for (n, count) in [2047u16, 2048, 4096, 65_535].into_iter().enumerate() {
         let mut img = good.clone();
         img[m + 10..m + 12].copy_from_slice(&count.to_le_bytes());
@@ -523,18 +524,18 @@ fn hostile_metadata_table() {
         }
         let r = hostile(&format!("meta-count-{n}.vhdx"), &img);
         if count > 2047 {
-            assert_eq!(r.code, 3, "{count}: {}", r.stdout);
+            assert_eq!(r.code, 2, "{count}: {}", r.stdout);
         } else {
             assert!(matches!(r.code, 0 | 2), "{count}: {}", r.stdout);
         }
     }
-    // 2047 unique user entries: more than 1024 users is a limit.
+    // 2047 unique user entries: more than 1024 users makes the table invalid (2.6.1.2).
     let mut img = good.clone();
     img[m + 10..m + 12].copy_from_slice(&2047u16.to_le_bytes());
     for i in 6..2047usize {
         entry(&mut img, i, uniq(u32::try_from(i).unwrap()), 0, 0, 1);
     }
-    assert_eq!(hostile("meta-users.vhdx", &img).code, 3);
+    assert_eq!(hostile("meta-users.vhdx", &img).code, 2);
     // 2047 entries, each a 1 MB item at the same place: overlap or out of region, never a read.
     let mut img = good.clone();
     img[m + 10..m + 12].copy_from_slice(&2047u16.to_le_bytes());

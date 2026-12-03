@@ -305,7 +305,14 @@ impl Metadata {
         if region_length < TABLE_SIZE {
             return Err(Error::Truncated);
         }
-        let table = MetadataTable::parse(&read_array::<{ TABLE_LEN }, S>(source, region_offset)?)?;
+        // Both count caps are specification rules (2.6.1.1 "must be less than or equal to 2,047",
+        // 2.6.1.2 more than 1,024 user entries makes the table "invalid"), so a file over them is
+        // invalid, not over a resource limit; `MetadataTable::parse` keeps the finer error.
+        let table = MetadataTable::parse(&read_array::<{ TABLE_LEN }, S>(source, region_offset)?)
+            .map_err(|e| match e {
+            Error::Limit(what) => Error::Invalid(what),
+            other => other,
+        })?;
         table.check_within_region(region_length)?;
         for e in table.entries() {
             if e.is_required && (e.is_user || !KNOWN_ITEMS.contains(&e.item_id)) {

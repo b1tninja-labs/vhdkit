@@ -4,11 +4,14 @@
 //! sector bitmap block entries are interleaved: the entry of the sector bitmap block of a chunk
 //! follows the entries of the payload blocks of that chunk (2.5, Figure 6). This module holds the
 //! geometry equations of 2.5 (read from the equation images of the PDF, see `docs/sources.md`), the
-//! interleave positions and the bit layout of one entry. Payload and bitmap states, offsets and the
-//! read planner are not built yet.
+//! interleave positions, the bit layout of one entry, the payload and sector bitmap states and a lazy
+//! `Bat` accessor that checks one entry at a time against the file (2.5.1.1, 2.5.1.2). The
+//! read planner is not built yet.
 
 use crate::meta::{validate_block_size, validate_sector_size, validate_virtual_disk_size};
-use crate::{Error, MIB};
+use crate::source::read_array;
+use crate::{ByteSource, Error, MIB};
+use alloc::vec::Vec;
 
 /// Size of one BAT entry in bytes: 64 bits (2.5.1).
 pub const ENTRY_SIZE: u64 = 8;
@@ -195,5 +198,310 @@ impl BatEntry {
     #[must_use]
     pub const fn file_offset(&self) -> u64 {
         self.file_offset_mb << 20
+    }
+}
+
+/// The state of a payload block (2.5.1.1). Values 4 and 5 are reserved and refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadState {
+    /// 0, `PAYLOAD_BLOCK_NOT_PRESENT`.
+    NotPresent,
+    /// 1, `PAYLOAD_BLOCK_UNDEFINED`.
+    Undefined,
+    /// 2, `PAYLOAD_BLOCK_ZERO`.
+    Zero,
+    /// 3, `PAYLOAD_BLOCK_UNMAPPED`.
+    Unmapped,
+    /// 6, `PAYLOAD_BLOCK_FULLY_PRESENT`.
+    FullyPresent,
+    /// 7, `PAYLOAD_BLOCK_PARTIALLY_PRESENT`: valid in a differencing image only.
+    PartiallyPresent,
+}
+
+impl PayloadState {
+    /// Interpret a raw 3-bit state.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for the reserved values 4 and 5 (and anything above 7).
+    pub const fn from_raw(raw: u8) -> Result<Self, Error> {
+        match raw {
+            0 => Ok(Self::NotPresent),
+            1 => Ok(Self::Undefined),
+            2 => Ok(Self::Zero),
+            3 => Ok(Self::Unmapped),
+            6 => Ok(Self::FullyPresent),
+            7 => Ok(Self::PartiallyPresent),
+            _ => Err(Error::Invalid("reserved payload block state")),
+        }
+    }
+
+    /// Whether the entry locates block contents in this file.
+    #[must_use]
+    pub const fn has_offset(self) -> bool {
+        matches!(self, Self::FullyPresent | Self::PartiallyPresent)
+    }
+}
+
+/// The state of a sector bitmap block (2.5.1.2). Values 1 to 5 and 7 are reserved and refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectorBitmapState {
+    /// 0, `SB_BLOCK_NOT_PRESENT`: the block is not allocated; the offset is reserved.
+    NotPresent,
+    /// 6, `SB_BLOCK_PRESENT`: the block is at the file offset. Valid in a differencing image only.
+    Present,
+}
+
+impl SectorBitmapState {
+    /// Interpret a raw 3-bit state.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for the reserved values.
+    pub const fn from_raw(raw: u8) -> Result<Self, Error> {
+        match raw {
+            0 => Ok(Self::NotPresent),
+            6 => Ok(Self::Present),
+            _ => Err(Error::Invalid("reserved sector bitmap block state")),
+        }
+    }
+}
+
+/// A validated payload BAT entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PayloadEntry {
+    /// The state.
+    pub state: PayloadState,
+    /// The file offset of the block, `Some` only in the states that locate contents in this file
+    /// (fully and partially present). The offset field is reserved for not present and zero, and for
+    /// undefined and unmapped it may be stale, so it is neither exposed nor checked there.
+    pub file_offset: Option<u64>,
+}
+
+/// A validated sector bitmap BAT entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitmapEntry {
+    /// The state.
+    pub state: SectorBitmapState,
+    /// The file offset of the 1 MB block, `Some` only when present.
+    pub file_offset: Option<u64>,
+}
+
+/// A lazy view of the BAT region of one file: entries are read one at a time from the source, never
+/// the whole table (the table can be hundreds of megabytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bat {
+    geometry: Geometry,
+    differencing: bool,
+    region_offset: u64,
+    region_length: u64,
+    file_len: u64,
+}
+
+impl Bat {
+    /// Describe the BAT region at `region_offset` of `region_length` bytes in a file of `file_len`
+    /// bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when the region is too small for the geometry (2.5), starts inside the
+    /// header section, or extends past the end of the file.
+    pub fn new(
+        geometry: Geometry,
+        differencing: bool,
+        region_offset: u64,
+        region_length: u64,
+        file_len: u64,
+    ) -> Result<Self, Error> {
+        geometry.check_region_length(region_length, differencing)?;
+        let end = region_offset
+            .checked_add(region_length)
+            .ok_or(Error::Invalid("BAT region"))?;
+        if region_offset < MIB || end > file_len {
+            return Err(Error::Invalid("BAT region outside the file"));
+        }
+        Ok(Self {
+            geometry,
+            differencing,
+            region_offset,
+            region_length,
+            file_len,
+        })
+    }
+
+    /// The geometry the table was described with.
+    #[must_use]
+    pub const fn geometry(&self) -> &Geometry {
+        &self.geometry
+    }
+
+    /// The number of entries the geometry needs.
+    #[must_use]
+    pub const fn total_entries(&self) -> u64 {
+        self.geometry.total_entries(self.differencing)
+    }
+
+    fn raw_entry<S: ByteSource + ?Sized>(&self, source: &S, index: u64) -> Result<BatEntry, Error> {
+        if index >= self.total_entries() {
+            return Err(Error::Invalid("BAT index"));
+        }
+        // `index * 8` is within the region, which `new` checked fits in the file.
+        let at = self.region_offset + index * ENTRY_SIZE;
+        BatEntry::decode(u64::from_le_bytes(read_array::<8, S>(source, at)?))
+    }
+
+    /// A block of `len` bytes at the entry's offset must lie after the header section and inside the
+    /// file (2.5.1).
+    fn locate(&self, entry: BatEntry, len: u64) -> Result<u64, Error> {
+        let offset = entry.file_offset();
+        if offset < MIB {
+            return Err(Error::Invalid("BAT offset inside the header section"));
+        }
+        match offset.checked_add(len) {
+            Some(end) if end <= self.file_len => Ok(offset),
+            _ => Err(Error::Invalid("BAT offset past the end of the file")),
+        }
+    }
+
+    /// Read and validate the entry of payload block `block`.
+    ///
+    /// * Reserved states 4 and 5 are refused; state 7 is refused unless the image is differencing
+    ///   (2.5.1.1).
+    /// * A fully or partially present block needs a non-zero offset after the header section, with
+    ///   the whole block inside the file (2.5.1).
+    /// * A partially present block needs its sector bitmap block allocated: the bitmap entry of its
+    ///   chunk must be present (2.5.1.1).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for any violation or a block past the last, else as
+    /// [`ByteSource::read_at`].
+    pub fn payload_entry<S: ByteSource + ?Sized>(
+        &self,
+        source: &S,
+        block: u64,
+    ) -> Result<PayloadEntry, Error> {
+        let index = self
+            .geometry
+            .payload_entry_index(block)
+            .ok_or(Error::Invalid("payload block index"))?;
+        let entry = self.raw_entry(source, index)?;
+        let state = PayloadState::from_raw(entry.state)?;
+        if state == PayloadState::PartiallyPresent {
+            if !self.differencing {
+                return Err(Error::Invalid(
+                    "partially present block in a fixed or dynamic image",
+                ));
+            }
+            let chunk = block / self.geometry.chunk_ratio();
+            if self.bitmap_entry(source, chunk)?.state != SectorBitmapState::Present {
+                return Err(Error::Invalid(
+                    "partially present block without a sector bitmap block",
+                ));
+            }
+        }
+        let file_offset = if state.has_offset() {
+            if entry.file_offset_mb == 0 {
+                return Err(Error::Invalid("present block without a file offset"));
+            }
+            Some(self.locate(entry, u64::from(self.geometry.block_size()))?)
+        } else {
+            None
+        };
+        Ok(PayloadEntry { state, file_offset })
+    }
+
+    /// Read and validate the entry of the sector bitmap block of chunk `chunk`. Present is refused
+    /// unless the image is differencing (2.5.1.2); a present block needs a non-zero offset after the
+    /// header section with the whole 1 MB inside the file.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for any violation or a chunk past the last, else as
+    /// [`ByteSource::read_at`].
+    pub fn bitmap_entry<S: ByteSource + ?Sized>(
+        &self,
+        source: &S,
+        chunk: u64,
+    ) -> Result<BitmapEntry, Error> {
+        let index = self
+            .geometry
+            .bitmap_entry_index(chunk)
+            .ok_or(Error::Invalid("sector bitmap block index"))?;
+        let entry = self.raw_entry(source, index)?;
+        let state = SectorBitmapState::from_raw(entry.state)?;
+        let file_offset = if state == SectorBitmapState::Present {
+            if !self.differencing {
+                return Err(Error::Invalid(
+                    "present sector bitmap block in a fixed or dynamic image",
+                ));
+            }
+            if entry.file_offset_mb == 0 {
+                return Err(Error::Invalid("present block without a file offset"));
+            }
+            Some(self.locate(entry, SECTOR_BITMAP_BLOCK_SIZE)?)
+        } else {
+            None
+        };
+        Ok(BitmapEntry { state, file_offset })
+    }
+
+    /// Scan every entry and check the rules that span entries: each non-zero offset is unique and no
+    /// block overlaps another block, the BAT region itself or any of `other_extents` (the caller's
+    /// `(offset, length)` pairs for the metadata region, the log and so on) (2.5.1).
+    ///
+    /// Work and memory are bounded before they start: more than `max_entries` entries is
+    /// [`Error::Limit`], and so is more than `max_tracked` located blocks (the table of extents is
+    /// that long at most, and is grown by pushes, never sized from the file).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Limit`] over either cap, [`Error::Invalid`] for an entry violation or an overlap,
+    /// else as [`ByteSource::read_at`].
+    pub fn validate_all<S: ByteSource + ?Sized>(
+        &self,
+        source: &S,
+        other_extents: &[(u64, u64)],
+        max_entries: u64,
+        max_tracked: usize,
+    ) -> Result<(), Error> {
+        let total = self.total_entries();
+        if total > max_entries {
+            return Err(Error::Limit("BAT entries scanned"));
+        }
+        let ratio = self.geometry.chunk_ratio();
+        let block = u64::from(self.geometry.block_size());
+        let mut blocks: Vec<(u64, u64)> = Vec::new();
+        for index in 0..total {
+            let located = if index % (ratio + 1) == ratio {
+                let e = self.bitmap_entry(source, index / (ratio + 1))?;
+                e.file_offset.map(|o| (o, SECTOR_BITMAP_BLOCK_SIZE))
+            } else {
+                let e = self.payload_entry(source, index - index / (ratio + 1))?;
+                e.file_offset.map(|o| (o, block))
+            };
+            if let Some(extent) = located {
+                if blocks.len() >= max_tracked {
+                    return Err(Error::Limit("BAT blocks tracked"));
+                }
+                blocks.push(extent);
+            }
+        }
+        blocks.sort_unstable();
+        // Every block ends inside the file (`locate`), so the sums cannot overflow. After sorting,
+        // any overlap or shared offset shows between neighbours.
+        if blocks.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
+            return Err(Error::Invalid("BAT blocks overlap or share an offset"));
+        }
+        let region = (self.region_offset, self.region_length);
+        for &(start, len) in other_extents.iter().chain(core::iter::once(&region)) {
+            let end = start
+                .checked_add(len)
+                .ok_or(Error::Invalid("extent overflows"))?;
+            if len != 0 && blocks.iter().any(|&(o, l)| o < end && start < o + l) {
+                return Err(Error::Invalid("BAT block overlaps another structure"));
+            }
+        }
+        Ok(())
     }
 }

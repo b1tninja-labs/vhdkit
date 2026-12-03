@@ -134,6 +134,23 @@ impl<S: ByteSource + ?Sized> ByteSource for Budget<'_, S> {
 
 /// Inspect the image in `source` within `limits`.
 ///
+/// ```
+#[doc = include_str!("../docs/tiny_image.txt")]
+/// use vhdkit::inspect::{DiskType, Limits, inspect};
+///
+/// let report = inspect(&image[..], Limits::default()).unwrap();
+/// assert_eq!(report.disk_type, DiskType::Dynamic);
+/// assert_eq!(report.virtual_size, 1 << 20);
+/// assert!(!report.log_pending);
+///
+/// // A byte budget smaller than the structures stops the inspection with `Error::Limit`.
+/// let tight = Limits { max_bytes_read: 1024, ..Limits::default() };
+/// assert!(matches!(inspect(&image[..], tight), Err(vhdkit::Error::Limit(_))));
+///
+/// // A buffer that is not an image is an error, not a hang.
+/// assert!(inspect(&[0u8; 16][..], Limits::default()).is_err());
+/// ```
+///
 /// # Errors
 ///
 /// [`Error::Limit`] when the byte budget is exhausted (also when a reader would have reported the

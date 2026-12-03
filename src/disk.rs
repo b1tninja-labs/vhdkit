@@ -236,6 +236,21 @@ impl<S: ByteSource> Image<S> {
     /// Open one image. A differencing image opens without its parent; reads that need the parent
     /// fail until it is supplied through [`open_chain`](Self::open_chain).
     ///
+    /// ```
+    #[doc = include_str!("../docs/tiny_image.txt")]
+    /// use vhdkit::disk::{Image, OpenOptions};
+    ///
+    /// let img = Image::open(&image[..], &OpenOptions::new()).unwrap();
+    /// assert_eq!(img.virtual_size(), 1 << 20);
+    /// assert!(!img.has_parent());
+    ///
+    /// // A source over `max_file_len` is refused before any byte is read.
+    /// let small = OpenOptions::new().with_max_file_len(1024);
+    /// assert!(Image::open(&image[..], &small).is_err());
+    /// // So is a buffer that holds no image.
+    /// assert!(Image::open(&[0u8; 4096][..], &OpenOptions::new()).is_err());
+    /// ```
+    ///
     /// # Errors
     ///
     /// [`Error::Limit`] when the source is over `max_file_len`; [`Error::Unsupported`] when the log
@@ -291,6 +306,27 @@ impl<S: ByteSource> Image<S> {
     /// As [`open`](Self::open) for every file, [`Error::Invalid`] for a parent not found, a linkage
     /// mismatch or a sector size mismatch, [`Error::Corrupt`] for a loop and [`Error::Limit`] for a
     /// chain over the depth cap.
+    ///
+    /// ```
+    #[doc = include_str!("../docs/tiny_image.txt")]
+    /// use vhdkit::Error;
+    /// use vhdkit::disk::{Image, OpenOptions, ParentOpener};
+    /// use vhdkit::parent::Candidate;
+    ///
+    /// /// Looks parents up in a table; this one is empty, so it never finds one.
+    /// struct NoParents;
+    /// impl<'a> ParentOpener<&'a [u8]> for NoParents {
+    ///     fn open_parent(&mut self, candidates: &[Candidate<'_>]) -> Result<Option<&'a [u8]>, Error> {
+    ///         // A real opener tries `candidates` in order, by `kind` and `path`.
+    ///         let _ = candidates;
+    ///         Ok(None)
+    ///     }
+    /// }
+    ///
+    /// // A non-differencing image has no parent, so the opener is never asked.
+    /// let img = Image::open_chain(&image[..], &OpenOptions::new(), &mut NoParents).unwrap();
+    /// assert!(img.parent().is_none());
+    /// ```
     pub fn open_chain<O: ParentOpener<S>>(
         source: S,
         options: &OpenOptions,
@@ -453,6 +489,19 @@ impl<S: ByteSource> Image<S> {
     ///
     /// [`Error::Invalid`] when the range passes the end of the virtual disk. The iterator's items
     /// carry the errors of the BAT entries and the sector bitmap it meets; it ends after the first.
+    ///
+    /// ```
+    #[doc = include_str!("../docs/tiny_image.txt")]
+    /// use vhdkit::disk::{Extent, Image, OpenOptions};
+    ///
+    /// let img = Image::open(&image[..], &OpenOptions::new()).unwrap();
+    /// let extents: Vec<Extent> = img.plan_read(0, 4096).unwrap().collect::<Result<_, _>>().unwrap();
+    /// // The block is mapped at 3 MiB in the file: the whole range is one run of file bytes.
+    /// assert_eq!(extents, [Extent::File { offset: 3 << 20, len: 4096 }]);
+    ///
+    /// // A range past the end of the virtual disk is refused up front.
+    /// assert!(img.plan_read(1 << 20, 1).is_err());
+    /// ```
     pub fn plan_read(&self, offset: u64, len: u64) -> Result<Plan<'_, S>, Error> {
         let end = offset
             .checked_add(len)
@@ -475,6 +524,20 @@ impl<S: ByteSource> Image<S> {
     ///
     /// As [`plan_read`](Self::plan_read); [`Error::Unsupported`] when an extent needs a parent that
     /// was not opened; the parent's own errors, including a range past the parent's end.
+    ///
+    /// ```
+    #[doc = include_str!("../docs/tiny_image.txt")]
+    /// use vhdkit::disk::{Image, OpenOptions};
+    ///
+    /// let img = Image::open(&image[..], &OpenOptions::new()).unwrap();
+    /// let mut buf = [0xFFu8; 8];
+    /// img.read_at(0, &mut buf).unwrap();
+    /// assert_eq!(&buf, b"hello\0\0\0");
+    ///
+    /// // Reading past the end of the virtual disk is an error and fills nothing.
+    /// let mut tail = [0u8; 2];
+    /// assert!(img.read_at((1 << 20) - 1, &mut tail).is_err());
+    /// ```
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
         let mut pos = offset;
         let mut rest = buf;

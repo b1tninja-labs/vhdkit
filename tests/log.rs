@@ -10,8 +10,8 @@ use vhdkit::ByteSource;
 use vhdkit::crc32c::checksum;
 use vhdkit::header::Header;
 use vhdkit::log::{
-    Descriptor, ENTRY_HEADER_SIZE, EntryHeader, Overlay, ReplayLimits, assemble_sector, needed,
-    replay,
+    Descriptor, ENTRY_HEADER_SIZE, EntryHeader, Overlay, ReplayLimits, WRITE_OVERHEAD,
+    assemble_sector, needed, replay,
 };
 use vhdkit::{Error, Guid, MIB};
 
@@ -697,6 +697,28 @@ fn offsets_past_eof_extend_virtual_file() {
 }
 
 #[test]
+fn overlay_cap_charges_the_segment_index() {
+    // 100 disjoint zero descriptors: 32 bytes of payload each, but each also costs a list slot and
+    // index entries. A cap of 100 * 32 used to accept them; the index is now charged.
+    let h = header(guid(7));
+    let zeros: Vec<D> = (0..100u64)
+        .map(|i| D::Zero {
+            offset: 3 * MIB + i * 8192,
+            len: 4096,
+        })
+        .collect();
+    let img = image_with(&[(0, E::new(1, 0, zeros))]);
+    let payload_only = ReplayLimits::new().with_overlay_cap(100 * 32);
+    assert!(matches!(
+        replay(&img[..], &h, payload_only),
+        Err(Error::Limit(_))
+    ));
+    let charged = ReplayLimits::new().with_overlay_cap(100 * (32 + WRITE_OVERHEAD));
+    let ov = replay(&img[..], &h, charged).unwrap().unwrap();
+    assert_eq!(ov.charged(), 100 * (32 + WRITE_OVERHEAD));
+}
+
+#[test]
 fn overlay_cap_enforced() {
     let h = header(guid(7));
     let three = vec![
@@ -705,9 +727,10 @@ fn overlay_cap_enforced() {
         data_at(3 * MIB + 8192, 3),
     ];
     let img = image_with(&[(0, E::new(1, 0, three))]);
-    let tight = ReplayLimits::new().with_overlay_cap(2 * 4096);
+    let each = 4096 + WRITE_OVERHEAD;
+    let tight = ReplayLimits::new().with_overlay_cap(3 * each - 1);
     assert!(matches!(replay(&img[..], &h, tight), Err(Error::Limit(_))));
-    let exact = ReplayLimits::new().with_overlay_cap(3 * 4096);
+    let exact = ReplayLimits::new().with_overlay_cap(3 * each);
     assert!(replay(&img[..], &h, exact).unwrap().is_some());
     // A huge zero descriptor is one range, not a buffer: replays under a small cap.
     let big = E::new(

@@ -3,8 +3,9 @@
 Status: **scaffolded 2026-12-03 at the owner's request; M0 done, M1 partly built, unsequenced.** The plan was written
 2026-12-02 as plan-only (`D:\code\AGENTS.md` says a plan directory is a document, and `PORTFOLIO.md` section 7 names
 scaffolding ahead of its wave as the failure mode); the owner's request of 2026-12-03 overrides that, as it did for
-`rdpkit`. The crate (`Cargo.toml`, `src/`, `tests/`) holds the GUID, CRC-32C, file type identifier, header, BAT
-geometry and File Parameters code; `ROADMAP.md` marks which rows are `[ok]`. Below, "No code exists" and the
+`rdpkit`. The crate (`Cargo.toml`, `src/`, `tests/`, and the `vhdkit-cli` crate) holds the GUID, CRC-32C, file type
+identifier, header, region table, metadata, BAT, log replay, parent locator, disk (image reader and chain) and bounded
+inspect code; `ROADMAP.md` marks which rows are `[ok]`. Below, "No code exists" and the
 "reads: not yet" sentences describe the plan as written, not the repository. `ROADMAP.md` holds the obligation matrix and the owner decisions; `docs/sources.md` says
 exactly which sections were read. The project is not registered anywhere; the coordinator does that.
 

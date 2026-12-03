@@ -425,7 +425,8 @@ fn hostile_region_table_counts_and_extents() {
     });
     assert_eq!(hostile("region-2047-required.vhdx", &img).code, 2);
 
-    // Over the cap: a limit, whatever the count, and nothing is sized from it.
+    // Over 2,047: invalid by 2.2.3.1 ("MUST be less than or equal to 2,047"), so exit 2 and not the
+    // limit exit 3, whatever the count, and nothing is sized from it.
     for (n, count) in [2048u32, 65_535, 0x8000_0000, u32::MAX]
         .into_iter()
         .enumerate()

@@ -234,3 +234,34 @@ fn whole_table_scan_accepts_the_padded_last_chunk() {
     let img = b.build();
     open(&img).validate_bat(1 << 20, 1 << 10).unwrap();
 }
+
+/// A 4 MB image whose log overwrites the first sector of block 0 and that must be replayed to open.
+fn logged(mut b: ImageBuilder) -> Vec<u8> {
+    let m0 = b.present_block(0, |_| 1);
+    let entry = common::log_entry_overwrite(common::guid(0x1C), 1, m0 * MB, &[7u8; 4096]);
+    b.set_log(&entry);
+    b.build()
+}
+
+#[test]
+fn chain_overlay_budget_is_summed_over_the_chain() {
+    let mut parent = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    parent.data_write = common::guid(0x20);
+    parent.disk_id = common::guid(0x21);
+    let parent_img = logged(parent);
+    let child_img = logged(child(common::guid(0x20)));
+    let one = 4096 + vhdkit::log::WRITE_OVERHEAD;
+    let replay = OpenOptions::new().with_log_replay(true);
+    let open = |o: &OpenOptions| {
+        let mut opener = PathOpener::new(vec![("parent.vhdx", parent_img.as_slice())]);
+        Image::open_chain(child_img.as_slice(), o, &mut opener).err()
+    };
+    // No chain budget: each file is held to the per-file cap only (the default, unchanged).
+    assert_eq!(open(&replay), None);
+    // A budget of both files' charges is enough; one byte less fails on the parent.
+    assert_eq!(open(&replay.with_chain_overlay_budget(2 * one)), None);
+    assert_eq!(
+        open(&replay.with_chain_overlay_budget(2 * one - 1)),
+        Some(Error::Limit("log overlay"))
+    );
+}

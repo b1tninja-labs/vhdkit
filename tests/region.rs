@@ -278,6 +278,16 @@ fn second_copy_used_when_first_is_bad() {
 }
 
 #[test]
+fn entry_count_over_2047_in_both_copies_is_corrupt_not_a_limit() {
+    // 2.2.3.1: EntryCount "MUST be less than or equal to 2,047", so a larger count is an invalid
+    // table, and a file whose two copies are both invalid has no valid region table (exit 2 in the
+    // CLI), not a resource limit. `parse` still names the check as `Limit`; `read` reports Corrupt.
+    let over = build_with(2048, &[]);
+    let img = image(Some(&over), Some(&over));
+    assert_eq!(read(&img[..]), Err(Error::Corrupt("no valid region table")));
+}
+
+#[test]
 fn both_bad_or_missing_is_corrupt() {
     let a = build(&good());
     let mut bad = a;

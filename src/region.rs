@@ -234,7 +234,10 @@ pub struct TableRead {
 ///
 /// # Errors
 ///
-/// [`Error::Corrupt`] when neither copy is valid.
+/// [`Error::Corrupt`] when neither copy is valid. A copy whose `EntryCount` is over 2,047 is
+/// invalid, not a resource limit: 2.2.3.1 says the count "MUST be less than or equal to 2,047", so
+/// [`RegionTable::parse`]'s [`Error::Limit`] for it is folded into this error on purpose (the CLI
+/// exits 2, "invalid file", and not 3, "limit"). Do not propagate the inner error here.
 pub fn read<S: ByteSource + ?Sized>(source: &S) -> Result<TableRead, Error> {
     let load =
         |offset| read_array::<TABLE_SIZE, S>(source, offset).and_then(|b| RegionTable::parse(&b));

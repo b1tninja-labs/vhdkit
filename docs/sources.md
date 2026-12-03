@@ -43,8 +43,10 @@ following were **unread**, not "absent":
   bitmap block; the exponent was lost in extraction, so this is **not** taken from the page. It is derivable from the
   stated facts that a bitmap block is 1 MB and holds one bit per sector, and the derivation must be checked against
   the figure.
-- GUIDs: the known region and metadata-item GUIDs are printed in the tables of 2.2.3.2 and 2.6.2 with the group
-  breaks lost or shifted (for example `2DC27766-F623-4200-9D64115E9BFD4A08`). The GUID byte order on disk is **not
+- GUIDs: the known region and metadata-item GUIDs are printed in the tables of 2.2.3.2 and 2.6.2. An earlier note
+  here said the extraction had lost a group break in the BAT GUID; the openspecs text served by the MCP shows it
+  intact (`2DC27766-F623-4200-9D64-115E9BFD4A08`), so that claim is withdrawn (check the other GUIDs against the
+  served text, not against this note). The GUID byte order on disk is **not
   stated in the sections read**; settle it from the PDF before M1.
 - Section 3, "Structure Examples", says "None": there is **no specification test vector** for [MS-VHDX]. All vectors
   are hand-built from the layouts or come from an owner-supplied real image, and each test must say which.
@@ -200,12 +202,18 @@ vectors taken from a published document remain the CRC-32C ones.
 - Crate choices: an entry may wrap past the ring end, sector by sector (spec not explicit; unconfirmed against Windows);
   the scan stops when the new tail is `<=` the old one (2.3.3 step 7 reads `<`; equality loops forever); the scan reads
   at most 16 times the log length, then `Error::Limit`; bytes past EOF that no descriptor wrote read as zeros; the
-  overlay charges 4,096 per data descriptor and 32 per zero descriptor (default cap 64 MiB, `with_overlay_cap` lowers
-  it); the replayed file length is capped at 2^50; a descriptor end that overflows is invalid. `needed()` is a non-zero
+  overlay charges 4,096 per data descriptor and 32 per zero descriptor, plus 128 (`log::WRITE_OVERHEAD`) per descriptor
+  of either kind for the write list and the visible-segment index (default cap 64 MiB, `with_overlay_cap` lowers
+  it; `OpenOptions::with_chain_overlay_budget` caps the sum over a parent chain, off by default); the replayed file length is capped at 2^50; a descriptor end that overflows is invalid. `needed()` is a non-zero
   LogGuid with a non-zero LogLength, so it cannot tell an empty initialised log from a populated one: a populated ring
   with no valid sequence is `Corrupt`; whether that is right for a freshly created image needs a real image.
 - One mutation survives by design: the `total + len > size` guard in `find_active` looks unreachable and is kept as
   defence in depth.
+
+Region table `EntryCount` over 2,047 (2.2.3.1, "MUST be less than or equal to 2,047"): read on 2026-12-03 from the
+served text. The specification makes such a table invalid, so a file whose two copies both carry one is "no valid
+region table" (`Error::Corrupt`, CLI exit 2), not a resource limit (exit 3); `region::read` folds the parser's
+`Limit` into that on purpose.
 
 ### Parent locator (2.6.2.6 to 2.6.2.6.3)
 

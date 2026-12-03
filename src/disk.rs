@@ -85,6 +85,7 @@ pub struct OpenOptions {
     replay_limits: ReplayLimits,
     max_file_len: u64,
     max_chain_depth: usize,
+    chain_overlay_budget: Option<u64>,
 }
 
 impl Default for OpenOptions {
@@ -94,6 +95,7 @@ impl Default for OpenOptions {
             replay_limits: ReplayLimits::default(),
             max_file_len: DEFAULT_MAX_FILE_LEN,
             max_chain_depth: DEFAULT_MAX_CHAIN_DEPTH,
+            chain_overlay_budget: None,
         }
     }
 }
@@ -131,6 +133,17 @@ impl OpenOptions {
     #[must_use]
     pub const fn with_max_chain_depth(mut self, depth: usize) -> Self {
         self.max_chain_depth = depth;
+        self
+    }
+
+    /// Cap the overlay memory of a whole parent chain at `bytes`, summed over every file that
+    /// replays a log. The default is no chain-wide cap (`None`): each file is held only to the
+    /// per-file cap of [`ReplayLimits`], so a chain of `max_chain_depth` files may hold that many
+    /// times the per-file cap. A file whose replay would take the total over `bytes` fails with
+    /// [`Error::Limit`].
+    #[must_use]
+    pub const fn with_chain_overlay_budget(mut self, bytes: u64) -> Self {
+        self.chain_overlay_budget = Some(bytes);
         self
     }
 }
@@ -284,7 +297,9 @@ impl<S: ByteSource> Image<S> {
         opener: &mut O,
     ) -> Result<Self, Error> {
         let mut guard = ChainGuard::new(options.max_chain_depth);
-        let first = Self::open(source, options)?;
+        let mut spent = 0u64;
+        let first = Self::open(source, &Self::within_budget(options, spent))?;
+        spent = spent.saturating_add(first.overlay_charged());
         guard.enter(first.virtual_disk_id())?;
         let mut chain = alloc::vec![first];
         while let Some((vp, sector)) = chain.last().and_then(|child| {
@@ -298,7 +313,8 @@ impl<S: ByteSource> Image<S> {
             let src = opener
                 .open_parent(&candidates)?
                 .ok_or(Error::Invalid("parent not found"))?;
-            let parent = Self::open(src, options)?;
+            let parent = Self::open(src, &Self::within_budget(options, spent))?;
+            spent = spent.saturating_add(parent.overlay_charged());
             vp.check_linkage(parent.data_write_guid())?;
             if parent.logical_sector_size() != sector {
                 return Err(Error::Invalid("parent logical sector size differs"));
@@ -312,6 +328,27 @@ impl<S: ByteSource> Image<S> {
             next = Some(Box::new(image));
         }
         next.map(|b| *b).ok_or(Error::Corrupt("empty chain"))
+    }
+
+    /// The options for the next file of a chain: the per-file overlay cap lowered to what the
+    /// chain-wide budget has left, when there is a budget.
+    fn within_budget(options: &OpenOptions, spent: u64) -> OpenOptions {
+        let mut o = *options;
+        if let Some(budget) = options.chain_overlay_budget {
+            let left = budget.saturating_sub(spent);
+            o.replay_limits = o
+                .replay_limits
+                .with_overlay_cap(o.replay_limits.overlay_cap().min(left));
+        }
+        o
+    }
+
+    /// The overlay memory this file holds, zero when its log was not replayed.
+    fn overlay_charged(&self) -> u64 {
+        match &self.backing {
+            Backing::Plain(_) => 0,
+            Backing::Replayed { overlay, .. } => overlay.charged(),
+        }
     }
 
     /// The current header the image was opened with.

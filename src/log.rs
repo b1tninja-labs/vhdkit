@@ -73,10 +73,16 @@ pub const DEFAULT_MAX_FILE_LEN: u64 = 1 << 50;
 /// [`Error::Limit`].
 pub const SCAN_BUDGET_FACTOR: u64 = 16;
 
-/// What an [`Overlay`] is charged for a zero descriptor (it is held as a range, not as bytes).
+/// What an [`Overlay`] is charged for the bookkeeping of every write, whatever its kind: its slot in
+/// the write list plus the visible-segment index entries (a write adds at most two net segments, each
+/// a 32-byte key and value plus tree node overhead). An estimate, rounded up.
+pub const WRITE_OVERHEAD: u64 = 128;
+
+/// What an [`Overlay`] is charged for a zero descriptor, before the overhead (it is held as a range,
+/// not as bytes).
 const ZERO_OP_COST: u64 = DESCRIPTOR_SIZE as u64;
 
-/// What an [`Overlay`] is charged for a data descriptor: its 4 KB sector.
+/// What an [`Overlay`] is charged for a data descriptor, before the overhead: its 4 KB sector.
 const DATA_OP_COST: u64 = SECTOR_SIZE as u64;
 
 const SECTOR: u64 = SECTOR_SIZE as u64;
@@ -112,11 +118,19 @@ impl ReplayLimits {
         Self::default()
     }
 
-    /// Cap the overlay's memory: 4,096 bytes per data descriptor and 32 per zero descriptor.
+    /// Cap the overlay's memory: 4,096 bytes per data descriptor and 32 per zero descriptor, plus
+    /// [`WRITE_OVERHEAD`] bytes per descriptor of either kind for the write list and the
+    /// visible-segment index, so the cap bounds the memory actually held and not just the payload.
     #[must_use]
     pub const fn with_overlay_cap(mut self, bytes: u64) -> Self {
         self.overlay_cap = bytes;
         self
+    }
+
+    /// The overlay cap in bytes.
+    #[must_use]
+    pub const fn overlay_cap(&self) -> u64 {
+        self.overlay_cap
     }
 
     /// Cap the length the replayed file may be extended to.
@@ -361,6 +375,12 @@ impl Overlay {
         self.ops.len()
     }
 
+    /// The memory charged against the overlay cap so far (payload plus [`WRITE_OVERHEAD`] per write).
+    #[must_use]
+    pub const fn charged(&self) -> u64 {
+        self.charged
+    }
+
     /// The sequence number of the head entry of the active sequence.
     #[must_use]
     pub const fn head_sequence_number(&self) -> u64 {
@@ -503,7 +523,7 @@ impl Overlay {
         let cost = match op {
             Op::Zero { .. } => ZERO_OP_COST,
             Op::Data { .. } => DATA_OP_COST,
-        };
+        } + WRITE_OVERHEAD;
         self.charged = self
             .charged
             .checked_add(cost)

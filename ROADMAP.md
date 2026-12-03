@@ -99,6 +99,10 @@ A section number appears in an Anchor only after it was read; "unread" or "not f
 - **D6, caps.** Recommendation: set the parent-chain depth cap, overlay size cap and the maximum accepted image size as
   named constants with generous defaults and a builder to lower them; the owner picks the defaults. The specification
   fixes some bounds (2,047 entries, 64 TB, 1 MB to 256 MB blocks) and gives no cap for the others.
+  Proposed for the owner to decide: the overlay cap now also charges 128 bytes of bookkeeping per descriptor
+  (`log::WRITE_OVERHEAD`), and `OpenOptions::with_chain_overlay_budget` adds a chain-wide overlay budget that is off
+  by default, so a chain of 64 files may hold 64 times the 64 MiB per-file cap (4 GiB). Proposed default: 256 MiB
+  for the whole chain; not applied, the default is unchanged until the owner picks it.
 - **D7, patents.** Each Microsoft Open Specifications document carries a patent notice; whether [MS-VHDX] is covered by
   a promise has not been checked (same open question as rdpkit D5).
 - **D8, which region table copy.** The sections read give two copies and do not say which wins when only one is valid;

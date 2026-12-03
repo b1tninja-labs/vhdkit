@@ -1,0 +1,689 @@
+//! A deterministic, seeded mutation fuzzer (hostile-input stance of `PLAN.md`; `vhdx.hostile.*`).
+//!
+//! Each case starts from an image built by `tests/common/mod.rs` (fixed-like, dynamic, differencing
+//! with a locator, dynamic with a log), applies one to three structure-aware mutations (a header,
+//! region table, metadata table, item, BAT, locator or log field overwritten with a boundary value;
+//! a byte flipped; a region-table, metadata-table or BAT entry duplicated over another; the file
+//! truncated), usually re-seals the CRC-32C of the headers, region tables and the log entry so the
+//! damage reaches the code behind the checksum, and drives every entry point: `inspect` with small
+//! limits, `Image::open` (with and without log replay), `plan_read`, `read_at` and `validate_bat`,
+//! and `Image::open_chain` with an opener that hands back the same file, a pristine parent or a
+//! mutated one.
+//!
+//! What a case must satisfy, whatever the image:
+//!
+//! - no panic and no abort: every outcome is `Ok` or an `Error`;
+//! - `inspect` reads at most its own `max_bytes_read` through the counting source, and agrees with
+//!   its report;
+//! - the bytes requested through the counting source over the whole case stay under
+//!   `BYTES_PER_CASE_FLAT` plus the image lengths (8 MiB; the peak seen is under 3 MiB);
+//! - a range inside the virtual disk plans, a range past it does not, and a plan that completes
+//!   tiles its range exactly;
+//! - a case finishes within `CASE_DEADLINE` of wall clock (5 s, generous: a case takes milliseconds,
+//!   so a hit means a loop or a product sized by a field of the file);
+//! - an opened chain is no deeper than the cap and asks the opener at most `cap` times.
+//!
+//! The only randomness is the xorshift generator below, seeded with a fixed constant per test, so a
+//! failure reproduces from the seed and iteration number printed by the panic hook.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::unreadable_literal,
+    clippy::doc_markdown,
+    clippy::large_stack_arrays,
+    clippy::too_many_lines,
+    clippy::items_after_statements,
+    clippy::unused_self,
+    clippy::too_many_arguments
+)]
+
+mod common;
+
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::time::{Duration, Instant};
+
+use common::{ImageBuilder, MB, STATE_ZERO, braced, locator};
+use vhdkit::crc32c::checksum;
+use vhdkit::disk::{DEFAULT_MAX_CHAIN_DEPTH, Image, OpenOptions, ParentOpener};
+use vhdkit::inspect::{Limits, inspect};
+use vhdkit::log::ReplayLimits;
+use vhdkit::parent::Candidate;
+use vhdkit::{ByteSource, Error};
+
+/// Wall-clock allowance for one case.
+const CASE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The bytes one case may request through the counting source, in addition to once the image
+/// length: `inspect` is capped at 256 KiB, and each of the opens (replay on or off) and the chain
+/// reads headers, tables and metadata of at most about 1.3 MiB each plus a replayed log, bounded by
+/// the file, so a handful of file-length reads and the 1 MiB range buffers are the most a correct
+/// reader asks for. A buffer sized from a field of the file would blow through it.
+const BYTES_PER_CASE_FLAT: u64 = 8 * MB;
+const BYTES_PER_CASE_PER_FILE_BYTE: u64 = 1;
+
+/// The caps of the small `inspect` run.
+const SMALL: Limits = Limits {
+    max_bytes_read: 256 * 1024,
+    max_entries_scanned: 64,
+};
+
+/// Most extents followed in one plan.
+const MAX_EXTENTS: usize = 1 << 14;
+
+/// xorshift64*: tiny, fixed, no operating system randomness.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn chance(&mut self, num: usize, den: usize) -> bool {
+        self.below(den) < num
+    }
+}
+
+/// A source that counts every byte requested, whether or not the read succeeds.
+#[derive(Clone, Copy)]
+struct Count<'a> {
+    bytes: &'a [u8],
+    total: &'a Cell<u64>,
+}
+
+impl ByteSource for Count<'_> {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.total.set(self.total.get() + buf.len() as u64);
+        self.bytes.read_at(offset, buf)
+    }
+}
+
+/// Hands back one fixed byte string as the parent and counts how often it is asked.
+struct FixedOpener<'a> {
+    bytes: &'a [u8],
+    total: &'a Cell<u64>,
+    calls: usize,
+}
+
+impl<'a> ParentOpener<Count<'a>> for FixedOpener<'a> {
+    fn open_parent(&mut self, _: &[Candidate<'_>]) -> Result<Option<Count<'a>>, Error> {
+        self.calls += 1;
+        Ok(Some(Count {
+            bytes: self.bytes,
+            total: self.total,
+        }))
+    }
+}
+
+/// An image, the (offset, width) of the fields worth overwriting, and where its log entry sits.
+struct Seed {
+    name: &'static str,
+    img: Vec<u8>,
+    fields: Vec<(usize, usize)>,
+    /// Region-table entries, metadata-table entries and BAT entries (offset of each, length).
+    entries: Vec<(usize, usize)>,
+    log_off: Option<usize>,
+    hot: Vec<(usize, usize)>,
+}
+
+fn seed_of(name: &'static str, b: &ImageBuilder, has_locator: bool, log_off: Option<u64>) -> Seed {
+    let mut fields: Vec<(usize, usize)> = Vec::new();
+    let mut entries: Vec<(usize, usize)> = Vec::new();
+    let mut hot: Vec<(usize, usize)> = vec![(0, 8)];
+    for h in [65536usize, 131072] {
+        for (at, w) in [(4, 4), (8, 8), (64, 2), (66, 2), (68, 4), (72, 8), (0, 4)] {
+            fields.push((h + at, w));
+        }
+        hot.push((h, 80));
+    }
+    for t in [196608usize, 262144] {
+        for (at, w) in [(4, 4), (8, 4), (12, 4), (0, 4)] {
+            fields.push((t + at, w));
+        }
+        for i in 0..3 {
+            let e = t + 16 + 32 * i;
+            for (at, w) in [(16, 8), (24, 4), (28, 4)] {
+                fields.push((e + at, w));
+            }
+            entries.push((e, 32));
+        }
+        hot.push((t, 128));
+    }
+    let m = usize::try_from(b.metadata_offset()).unwrap();
+    for (at, w) in [(0, 8), (8, 2), (10, 2)] {
+        fields.push((m + at, w));
+    }
+    hot.push((m, 32 + 32 * 6));
+    let items = if has_locator { 6 } else { 5 };
+    for i in 0..items {
+        let e = m + 32 + 32 * i;
+        for (at, w) in [(16, 4), (20, 4), (24, 4)] {
+            fields.push((e + at, w));
+        }
+        entries.push((e, 32));
+    }
+    // File parameters, disk size, logical and physical sector size.
+    let item = |i: usize| m + 65536 + 4096 * i;
+    for (at, w) in [
+        (item(0), 4),
+        (item(0) + 4, 4),
+        (item(1), 8),
+        (item(3), 4),
+        (item(4), 4),
+    ] {
+        fields.push((at, w));
+    }
+    hot.push((item(0), 8));
+    hot.push((item(1), 8));
+    if has_locator {
+        let l = item(5);
+        for (at, w) in [(16, 2), (18, 2)] {
+            fields.push((l + at, w));
+        }
+        for i in 0..3 {
+            let e = l + 20 + 12 * i;
+            for (at, w) in [(0, 4), (4, 4), (8, 2), (10, 2)] {
+                fields.push((e + at, w));
+            }
+        }
+        hot.push((l, 200));
+    }
+    let bat = usize::try_from(b.bat_offset()).unwrap();
+    let bitmap = b.bitmap_index(0);
+    for i in (0..12).chain([bitmap]) {
+        fields.push((bat + 8 * i, 8));
+        entries.push((bat + 8 * i, 8));
+    }
+    hot.push((bat, 128));
+    let log_off = log_off.map(|o| usize::try_from(o).unwrap());
+    if let Some(l) = log_off {
+        for (at, w) in [
+            (0, 4),
+            (4, 4),
+            (8, 4),
+            (12, 4),
+            (16, 8),
+            (24, 4),
+            (28, 4),
+            (48, 8),
+            (56, 8),
+            (64, 4),
+            (68, 4),
+            (72, 8),
+            (80, 8),
+            (88, 8),
+            (4096, 4),
+            (4100, 4),
+            (8188, 4),
+        ] {
+            fields.push((l + at, w));
+        }
+        hot.push((l, 128));
+        hot.push((l + 4096, 32));
+    }
+    Seed {
+        name,
+        img: b.build(),
+        fields,
+        entries,
+        log_off,
+        hot,
+    }
+}
+
+fn fixed_like() -> Seed {
+    let mut b = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    b.leave_allocated = true;
+    for blk in 0..4 {
+        b.present_block(blk, |i| (i as u8) ^ (blk as u8));
+    }
+    seed_of("fixed", &b, false, None)
+}
+
+fn dynamic() -> Seed {
+    let mut b = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    b.present_block(0, |i| i as u8);
+    b.set_payload(1, STATE_ZERO, 0);
+    b.present_block(2, |i| (i >> 3) as u8);
+    seed_of("dynamic", &b, false, None)
+}
+
+fn child_builder() -> ImageBuilder {
+    let mut b = ImageBuilder::new(4 * MB, 1 << 20, 512).differencing(locator(&[
+        ("parent_linkage", &braced(common::guid(7))),
+        ("relative_path", "p.vhdx"),
+    ]));
+    let m = b.present_block(1, |i| i as u8);
+    b.set_payload(1, common::STATE_PARTIALLY_PRESENT, m);
+    b.set_bitmap(0, &[0xF0, 0x0F]);
+    b.present_block(3, |i| (i >> 2) as u8);
+    b
+}
+
+fn differencing() -> Seed {
+    seed_of("differencing", &child_builder(), true, None)
+}
+
+fn parent_seed() -> Seed {
+    let mut b = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    b.data_write = common::guid(7);
+    b.disk_id = common::guid(0xE1);
+    b.present_block(0, |_| 0x55);
+    b.present_block(1, |_| 0x66);
+    b.present_block(2, |_| 0x77);
+    seed_of("parent", &b, false, None)
+}
+
+fn logged() -> Seed {
+    let mut b = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    let m0 = b.present_block(0, |i| i as u8);
+    b.present_block(2, |i| (i >> 3) as u8);
+    let mut sector = [0xEEu8; 4096];
+    sector[0] = 1;
+    sector[4095] = 2;
+    let entry = common::log_entry_overwrite(common::guid(0x1C), 1, m0 * MB, &sector);
+    let at = b.set_log(&entry);
+    seed_of("logged", &b, false, Some(at))
+}
+
+fn put(img: &mut [u8], at: usize, width: usize, v: u64) {
+    if at.checked_add(width).is_some_and(|e| e <= img.len()) {
+        img[at..at + width].copy_from_slice(&v.to_le_bytes()[..width]);
+    }
+}
+
+fn reseal(img: &mut [u8], at: usize, len: usize) {
+    if at.checked_add(len).is_some_and(|e| e <= img.len()) {
+        img[at + 4..at + 8].fill(0);
+        let crc = checksum(&img[at..at + len]);
+        img[at + 4..at + 8].copy_from_slice(&crc.to_le_bytes());
+    }
+}
+
+/// Re-compute every CRC-32C the reader checks before it looks behind it.
+fn reseal_all(img: &mut [u8], log_off: Option<usize>) {
+    for at in [65536, 131072] {
+        reseal(img, at, 4096);
+    }
+    for at in [196608, 262144] {
+        reseal(img, at, 65536);
+    }
+    let claimed = img
+        .get(65536 + 72..65536 + 80)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        .and_then(|o| usize::try_from(o).ok());
+    for off in [log_off, claimed].into_iter().flatten() {
+        let Some(len) = off.checked_add(12).and_then(|e| img.get(off + 8..e)) else {
+            continue;
+        };
+        let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+        if len >= 64 && len % 4096 == 0 && len <= 1 << 20 {
+            reseal(img, off, len);
+        }
+    }
+}
+
+/// A boundary value for a field `width` bytes wide, in a file of `size` bytes.
+fn boundary(rng: &mut Rng, width: usize, size: u64) -> u64 {
+    let max = if width == 8 {
+        u64::MAX
+    } else {
+        (1u64 << (8 * width)) - 1
+    };
+    let v = match rng.below(14) {
+        0 => 0,
+        1 => 1,
+        2 => max,
+        3 => max - 1,
+        4 => 2047,
+        5 => 2048,
+        6 => size.wrapping_sub(1),
+        7 => size,
+        8 => size + 1,
+        9 => 1 << 20,
+        10 => (1 << 20) - 1,
+        11 => (size / 2) & !0xFFFFF,
+        12 => rng.next() & 0xFFFF_FFFF,
+        _ => rng.next(),
+    };
+    v & max
+}
+
+/// Apply the mutations; the notes say what was done, for the failure message.
+fn mutate(rng: &mut Rng, seed: &Seed, notes: &mut Vec<String>) -> Vec<u8> {
+    let mut img = seed.img.clone();
+    let size = img.len() as u64;
+    let mut truncate = None;
+    for _ in 0..=rng.below(3) {
+        match rng.below(11) {
+            0..=5 | 9 => {
+                let (at, w) = seed.fields[rng.below(seed.fields.len())];
+                let v = boundary(rng, w, size);
+                notes.push(format!("put{} @{at:#x} = {v:#x}", w * 8));
+                put(&mut img, at, w, v);
+            }
+            6 | 7 => {
+                let (at, len) = seed.hot[rng.below(seed.hot.len())];
+                let at = at + rng.below(len);
+                let bit = 1u8 << rng.below(8);
+                notes.push(format!("flip @{at:#x} ^ {bit:#x}"));
+                if let Some(b) = img.get_mut(at) {
+                    *b ^= bit;
+                }
+            }
+            8 => {
+                if seed.entries.is_empty() {
+                    continue;
+                }
+                let (a, len) = seed.entries[rng.below(seed.entries.len())];
+                let (b, len2) = seed.entries[rng.below(seed.entries.len())];
+                let n = len.min(len2);
+                notes.push(format!("copy {n} bytes @{a:#x} -> @{b:#x}"));
+                if a + n <= img.len() && b + n <= img.len() {
+                    img.copy_within(a..a + n, b);
+                }
+            }
+            _ => {
+                let at = match rng.below(4) {
+                    0 => rng.below(img.len()),
+                    1 => seed.fields[rng.below(seed.fields.len())].0,
+                    2 => img.len() - 1,
+                    _ => rng.below(512 * 1024),
+                };
+                notes.push(format!("truncate to {at:#x}"));
+                truncate = Some(truncate.map_or(at, |t: usize| t.min(at)));
+            }
+        }
+    }
+    if rng.chance(7, 10) {
+        notes.push("reseal".into());
+        reseal_all(&mut img, seed.log_off);
+    }
+    if let Some(t) = truncate {
+        img.truncate(t);
+    }
+    img
+}
+
+/// Plan and read a few ranges of the virtual disk, checking what a plan must satisfy.
+fn exercise(image: &Image<Count<'_>>) {
+    let vs = image.virtual_size();
+    let ranges = [
+        (0, vs.min(65536)),
+        (vs / 2, (vs - vs / 2).min(100_000)),
+        (vs.saturating_sub(4096), vs.min(4096)),
+        (1, vs.saturating_sub(1).min(1 << 20)),
+        (vs, 0),
+        (vs, 1),
+        (vs.saturating_sub(1), 2),
+        (u64::MAX, 2),
+        (u64::MAX - 1, 2),
+    ];
+    for (offset, len) in ranges {
+        let inside = offset.checked_add(len).is_some_and(|e| e <= vs);
+        let plan = image.plan_read(offset, len);
+        assert_eq!(plan.is_ok(), inside, "plan_read({offset}, {len}) of {vs}");
+        let Ok(plan) = plan else { continue };
+        let mut sum = 0u64;
+        let mut clean = true;
+        let mut n = 0;
+        for extent in plan {
+            n += 1;
+            if n > MAX_EXTENTS {
+                clean = false;
+                break;
+            }
+            if let Ok(e) = extent {
+                assert!(!e.is_empty() || len == 0, "empty extent");
+                sum += e.len();
+            } else {
+                clean = false;
+                break;
+            }
+        }
+        if clean {
+            assert_eq!(sum, len, "plan tiles ({offset}, {len})");
+        }
+        if len <= 1 << 20 {
+            let mut buf = vec![0u8; usize::try_from(len).unwrap()];
+            let _ = image.read_at(offset, &mut buf);
+        }
+    }
+    let _ = image.validate_bat(1 << 12, 1 << 10);
+}
+
+fn options(iter: usize) -> OpenOptions {
+    OpenOptions::new()
+        .with_log_replay(iter % 2 == 0)
+        .with_replay_limits(ReplayLimits::new().with_overlay_cap(1 << 20))
+}
+
+fn check_bound(total: &Cell<u64>, files: &[usize]) {
+    let bound = BYTES_PER_CASE_FLAT
+        + BYTES_PER_CASE_PER_FILE_BYTE * files.iter().map(|&l| l as u64).sum::<u64>();
+    assert!(
+        total.get() <= bound,
+        "requested {} bytes, bound {bound}",
+        total.get()
+    );
+}
+
+/// What the cases did: the most bytes requested in one case, and how many opened.
+#[derive(Default)]
+struct Stats {
+    peak: Cell<u64>,
+    opened: Cell<usize>,
+}
+
+/// Every entry point on one image.
+fn drive(img: &[u8], iter: usize, peak: &Stats) {
+    let total = Cell::new(0);
+    let src = Count {
+        bytes: img,
+        total: &total,
+    };
+    let r = inspect(&src, SMALL);
+    assert!(
+        total.get() <= SMALL.max_bytes_read,
+        "inspect requested {} bytes",
+        total.get()
+    );
+    if let Ok(i) = r {
+        assert!(i.bytes_read <= SMALL.max_bytes_read);
+        assert!(i.entries_scanned <= SMALL.max_entries_scanned);
+    }
+    if let Ok(image) = Image::open(src, &options(iter)) {
+        peak.opened.set(peak.opened.get() + 1);
+        exercise(&image);
+    }
+    check_bound(&total, &[img.len()]);
+    peak.peak.set(peak.peak.get().max(total.get()));
+}
+
+/// Run `body` and, on a panic, say which seed and iteration reproduce it.
+fn guarded(test: &str, seed: u64, iter: usize, notes: &[String], body: impl FnOnce()) {
+    let start = Instant::now();
+    if let Err(p) = catch_unwind(AssertUnwindSafe(body)) {
+        eprintln!("{test}: seed {seed:#x} iteration {iter} panicked after: {notes:?}");
+        resume_unwind(p);
+    }
+    assert!(
+        start.elapsed() < CASE_DEADLINE,
+        "{test}: seed {seed:#x} iteration {iter} took {:?} after {notes:?}",
+        start.elapsed()
+    );
+}
+
+fn run_single(seed: &Seed, rng_seed: u64, iterations: usize) {
+    let mut rng = Rng::new(rng_seed);
+    let peak = Stats::default();
+    // The pristine seed must be a good image: the fuzzer starts from something that opens.
+    let total = Cell::new(0);
+    let src = Count {
+        bytes: &seed.img,
+        total: &total,
+    };
+    assert!(inspect(&src, Limits::default()).is_ok(), "{}", seed.name);
+    let opts = OpenOptions::new().with_log_replay(true);
+    assert!(Image::open(src, &opts).is_ok(), "{} opens", seed.name);
+    for iter in 0..iterations {
+        let mut notes = Vec::new();
+        let img = mutate(&mut rng, seed, &mut notes);
+        guarded(seed.name, rng_seed, iter, &notes, || {
+            drive(&img, iter, &peak);
+        });
+    }
+    eprintln!(
+        "{}: {iterations} iterations, {} opened, peak {} bytes requested in one case",
+        seed.name,
+        peak.opened.get(),
+        peak.peak.get()
+    );
+}
+
+const ITERATIONS: usize = 1500;
+
+#[test]
+fn fuzz_fixed_like_image() {
+    run_single(&fixed_like(), 0x9E37_79B9_7F4A_7C15, ITERATIONS);
+}
+
+#[test]
+fn fuzz_dynamic_image() {
+    run_single(&dynamic(), 0xD1B5_4A32_D192_ED03, ITERATIONS);
+}
+
+#[test]
+fn fuzz_differencing_image_alone() {
+    run_single(&differencing(), 0xA24B_AED4_963E_E407, ITERATIONS);
+}
+
+#[test]
+fn fuzz_image_with_a_log() {
+    run_single(&logged(), 0x8CB9_2BA7_2F3D_8DD7, ITERATIONS * 2);
+}
+
+/// Open a chain: the mutated child with the same file, a pristine parent or a mutated parent.
+fn drive_chain(child: &[u8], parent: &[u8], iter: usize, peak: &Stats) {
+    let total = Cell::new(0);
+    let src = Count {
+        bytes: child,
+        total: &total,
+    };
+    let mut opener = FixedOpener {
+        bytes: parent,
+        total: &total,
+        calls: 0,
+    };
+    let r = Image::open_chain(src, &options(iter), &mut opener);
+    assert!(
+        opener.calls <= DEFAULT_MAX_CHAIN_DEPTH,
+        "opener asked too often"
+    );
+    if let Ok(image) = r {
+        peak.opened.set(peak.opened.get() + 1);
+        let mut depth = 1;
+        let mut at = &image;
+        while let Some(p) = at.parent() {
+            depth += 1;
+            at = p;
+        }
+        assert!(depth <= DEFAULT_MAX_CHAIN_DEPTH, "chain depth {depth}");
+        exercise(&image);
+    }
+    check_bound(&total, &[child.len(), parent.len()]);
+    peak.peak.set(peak.peak.get().max(total.get()));
+}
+
+#[test]
+fn fuzz_chain_with_the_same_a_pristine_or_a_mutated_parent() {
+    let child = differencing();
+    let parent = parent_seed();
+    // The pristine pair is a good chain, and its first block reads from the parent.
+    {
+        let total = Cell::new(0);
+        let mut opener = FixedOpener {
+            bytes: &parent.img,
+            total: &total,
+            calls: 0,
+        };
+        let src = Count {
+            bytes: &child.img,
+            total: &total,
+        };
+        let image = Image::open_chain(src, &OpenOptions::new(), &mut opener).expect("chain");
+        let mut buf = [0u8; 4];
+        image.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, [0x55; 4]);
+    }
+    let rng_seed = 0xC2B2_AE3D_27D4_EB4F;
+    let mut rng = Rng::new(rng_seed);
+    let peak = Stats::default();
+    let iterations = ITERATIONS;
+    for iter in 0..iterations {
+        let mut notes = Vec::new();
+        let c = mutate(&mut rng, &child, &mut notes);
+        let mode = rng.below(4);
+        let p = if mode == 2 {
+            notes.push("parent mutated".into());
+            mutate(&mut rng, &parent, &mut notes)
+        } else {
+            Vec::new()
+        };
+        guarded("chain", rng_seed, iter, &notes, || match mode {
+            0 | 3 => drive_chain(&c, &parent.img, iter, &peak),
+            1 => drive_chain(&c, &c, iter, &peak),
+            _ => drive_chain(&c, &p, iter, &peak),
+        });
+    }
+    eprintln!(
+        "chain: {iterations} iterations, {} opened, peak {} bytes requested in one case",
+        peak.opened.get(),
+        peak.peak.get()
+    );
+}
+
+#[test]
+fn fuzz_the_same_file_as_its_own_parent_is_a_loop_error() {
+    let child = differencing();
+    let total = Cell::new(0);
+    let mut opener = FixedOpener {
+        bytes: &child.img,
+        total: &total,
+        calls: 0,
+    };
+    let src = Count {
+        bytes: &child.img,
+        total: &total,
+    };
+    assert!(Image::open_chain(src, &OpenOptions::new(), &mut opener).is_err());
+}
+
+#[test]
+fn fuzz_generator_is_deterministic() {
+    let seed = dynamic();
+    let run = |s| {
+        let mut rng = Rng::new(s);
+        let mut notes = Vec::new();
+        let img = mutate(&mut rng, &seed, &mut notes);
+        (img, notes)
+    };
+    assert_eq!(run(5), run(5));
+    assert_ne!(run(5).1, run(6).1);
+}

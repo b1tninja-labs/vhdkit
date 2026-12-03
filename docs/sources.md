@@ -253,3 +253,12 @@ BAT region entry in the region table at 192 KB, and compare them with the region
 `66 77 C2 2D 23 F6 00 42 9D 64 11 5E 9B FD 4A 08`, the first three fields are little-endian and R7 closes. The same file's
 header gives a FileWriteGuid to compare against any tool that prints it. Neither `qemu-img` nor an elevated `diskpart`
 was available in the session that wrote this, so it was not run.
+
+## Re-check against the served text (2026-12-02)
+
+MS-VHDX, MS-DTYP, MS-RSVD and MS-ERREF are now in the openspecs collection. Re-read: MS-VHDX 2.6.2.6.3 says
+`parent_linkage` MUST be present and `parent_linkage2` "can't be present"; the value is a lowercase string with
+braces; the parent's DataWriteGuid must match one of the two fields; paths are evaluated relative_path, volume_path,
+absolute_win32_path. This agrees with the code (which tolerates a present `parent_linkage2`, since an image may carry
+one). MS-DTYP 2.3.4.2 (packet GUID) gives Data1, Data2 and Data3 little-endian, Data4 as bytes. MS-VHDX itself does
+not say the file stores GUIDs in the packet form, so R7 / D9 stay unverified until a real image is read.

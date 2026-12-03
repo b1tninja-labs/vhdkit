@@ -3,6 +3,24 @@
 A workflow already exists: `.github/workflows/ci.yml` (on push to `main` and on pull requests). This file does not add
 one; it records what that workflow covers, what it leaves out, and a proposed change for the owner to accept or refuse.
 
+## Adopted
+
+The proposed jobs below are now in `.github/workflows/ci.yml`, unrun (the workflow cannot be run from the development
+machine):
+
+- `check`: matrix `os: [ubuntu-latest, windows-latest]` x `crate: [., vhdkit-cli]`, `fail-fast: false`, stable Rust
+  with `rustfmt` and `clippy`, `working-directory` set per crate, all four gates (the doc step with
+  `RUSTDOCFLAGS=-D warnings`). The library's fuzz and hostile tests stay in the normal `cargo test`; expect about
+  15-30 s.
+- The `ubuntu-latest` / `vhdkit-cli` leg has `continue-on-error: true` (as an expression on the matrix), because the
+  CLI tests have never run on Linux. The first run decides; remove the line once it is green.
+- `msrv`: Rust 1.85, `cargo test` in `.` and in `vhdkit-cli`, ubuntu only. It calls `cargo +1.85 test`, because each
+  crate's `rust-toolchain.toml` says `stable` and would otherwise override the installed 1.85 (the old job had this
+  defect and was in effect testing on stable).
+- Action pins are unchanged: `actions/checkout@v4`, `dtolnay/rust-toolchain@stable` and `@1.85`.
+
+The sections below describe the workflow as it was before this change.
+
 ## What exists
 
 - Job `check`, on `ubuntu-latest` with stable Rust and `rustfmt`, `clippy`: `cargo fmt --check`,

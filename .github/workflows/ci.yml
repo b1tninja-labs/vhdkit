@@ -7,7 +7,20 @@ permissions:
   contents: read
 jobs:
   check:
-    runs-on: ubuntu-latest
+    name: check (${{ matrix.os }}, ${{ matrix.crate }})
+    runs-on: ${{ matrix.os }}
+    # The vhdkit-cli tests have only ever been run on Windows. The ubuntu CLI leg
+    # is unproven on Linux, so it may fail without failing the workflow; the first
+    # run tells us. Remove this line once that leg has gone green.
+    continue-on-error: ${{ matrix.os == 'ubuntu-latest' && matrix.crate == 'vhdkit-cli' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        crate: [., vhdkit-cli]
+    defaults:
+      run:
+        working-directory: ${{ matrix.crate }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -15,13 +28,25 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # The library's fuzz and hostile-input tests run here as part of the normal
+      # test run; expect them to take about 15-30 s.
       - run: cargo test
       - run: cargo doc --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
   msrv:
+    name: msrv 1.85 (${{ matrix.crate }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [., vhdkit-cli]
+    defaults:
+      run:
+        working-directory: ${{ matrix.crate }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85
-      - run: cargo test
+      # rust-toolchain.toml in each crate pins "stable" and would override the
+      # installed default, so name the toolchain explicitly.
+      - run: cargo +1.85 test

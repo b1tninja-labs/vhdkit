@@ -404,3 +404,23 @@ fn truncated_region_or_source_is_an_error() {
         Err(Error::Truncated)
     );
 }
+
+/// 2.6.1.1: `EntryCount` "must be less than or equal to 2,047"; 2.6.1.2: with more than 1,024 user
+/// entries "the metadata table is invalid". A file that breaks either is invalid (exit 2 in the CLI),
+/// not over a resource limit (exit 3), exactly as the region table's count is (`region::read`).
+#[test]
+fn a_spec_violating_count_is_invalid_not_a_limit() {
+    let mut r = region(&known_items(), mib());
+    r[10..12].copy_from_slice(&(MAX_TABLE_ENTRIES + 1).to_le_bytes());
+    assert!(matches!(open(&r), Err(Error::Invalid(_))), "{:?}", open(&r));
+
+    let user = |n: u32| {
+        let mut b = [0u8; 16];
+        b[..4].copy_from_slice(&n.to_le_bytes());
+        (Guid::from_bytes(b), 0, 0, FLAG_IS_USER)
+    };
+    let over: Vec<_> = (1..=1025).map(user).collect();
+    let mut r = vec![0u8; mib()];
+    r[..TABLE].copy_from_slice(&table(&over));
+    assert!(matches!(open(&r), Err(Error::Invalid(_))), "{:?}", open(&r));
+}

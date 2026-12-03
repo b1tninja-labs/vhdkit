@@ -37,7 +37,7 @@ const fn build_table() -> [u32; 256] {
 }
 
 /// An incremental CRC-32C.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Crc32c(u32);
 
 impl Default for Crc32c {

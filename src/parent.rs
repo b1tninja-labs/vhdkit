@@ -248,7 +248,7 @@ impl VhdxParent {
 /// Guards a walk up the parent chain: a repeated identity or a chain deeper than the cap is an error,
 /// so a loop or a hostile chain cannot hang the caller. The caller chooses the identity it feeds
 /// in (the identity of each file it opens, for instance its `DataWriteGuid`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainGuard {
     max_depth: usize,
     seen: Vec<Guid>,
@@ -328,40 +328,8 @@ fn string_at(item: &[u8], offset: u32, len: u16) -> Result<String, Error> {
 /// the text says lowercase, and its own example is upper case.
 fn parse_braced_guid(text: &str) -> Result<Guid, Error> {
     const BAD: Error = Error::Invalid("parent linkage GUID text");
-    let b = text.as_bytes();
-    if b.len() != 38 || b[0] != b'{' || b[37] != b'}' {
-        return Err(BAD);
+    match text.as_bytes() {
+        [b'{', inner @ .., b'}'] => crate::guid::parse_hyphenated(inner).map_err(|_| BAD),
+        _ => Err(BAD),
     }
-    let mut nibbles = [0u8; 32];
-    let mut n = 0;
-    for (i, &c) in b[1..37].iter().enumerate() {
-        if matches!(i, 8 | 13 | 18 | 23) {
-            if c != b'-' {
-                return Err(BAD);
-            }
-            continue;
-        }
-        nibbles[n] = match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            b'A'..=b'F' => c - b'A' + 10,
-            _ => return Err(BAD),
-        };
-        n += 1;
-    }
-    let byte = |k: usize| (nibbles[2 * k] << 4) | nibbles[2 * k + 1];
-    let data1 = u32::from_be_bytes([byte(0), byte(1), byte(2), byte(3)]);
-    let data2 = u16::from_be_bytes([byte(4), byte(5)]);
-    let data3 = u16::from_be_bytes([byte(6), byte(7)]);
-    let data4 = [
-        byte(8),
-        byte(9),
-        byte(10),
-        byte(11),
-        byte(12),
-        byte(13),
-        byte(14),
-        byte(15),
-    ];
-    Ok(Guid::from_fields(data1, data2, data3, data4))
 }

@@ -19,6 +19,8 @@
 //! never opens a path. [`Image::open_chain`] walks the chain iteratively with a depth cap and a seen
 //! set, keyed on each file's Virtual Disk ID.
 
+use core::fmt;
+
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -230,6 +232,19 @@ pub struct Image<S> {
     locator: Option<ParentLocator>,
     parent: Option<Box<Image<S>>>,
     replayed: bool,
+}
+
+impl<S> fmt::Debug for Image<S> {
+    /// Prints the header, the BAT geometry and whether the image is differencing; the byte source
+    /// is not printed, so `S` needs no `Debug`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Image")
+            .field("header", &self.header)
+            .field("geometry", self.bat.geometry())
+            .field("has_parent", &self.meta.file_parameters.has_parent)
+            .field("replayed", &self.replayed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: ByteSource> Image<S> {
@@ -647,6 +662,17 @@ pub struct Plan<'a, S> {
     pos: u64,
     end: u64,
     pending: Option<Extent>,
+}
+
+impl<S> fmt::Debug for Plan<'_, S> {
+    /// Prints the cursor, the end and any pending extent; the image is not printed.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Plan")
+            .field("pos", &self.pos)
+            .field("end", &self.end)
+            .field("pending", &self.pending)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: ByteSource> Iterator for Plan<'_, S> {

@@ -245,3 +245,25 @@ fn log_is_refused_unless_replay_is_asked_and_never_written() {
     assert_eq!(rest[..], (4096..4104).map(pattern).collect::<Vec<_>>()[..]);
     assert_eq!(img, before, "the image bytes are untouched");
 }
+
+#[test]
+fn image_and_plan_debug_without_source_debug() {
+    struct Opaque<'a>(&'a [u8]);
+    impl vhdkit::ByteSource for Opaque<'_> {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+            self.0.read_at(offset, buf)
+        }
+    }
+    let img = ImageBuilder::new(4 * MB, BS as u32, 512).build();
+    let image = Image::open(Opaque(&img), &OpenOptions::new()).unwrap();
+    let text = format!("{image:?}");
+    assert!(
+        text.contains("has_parent: false") && text.contains("geometry"),
+        "{text}"
+    );
+    let plan = format!("{:?}", image.plan_read(0, 10).unwrap());
+    assert!(plan.starts_with("Plan"), "{plan}");
+}

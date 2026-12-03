@@ -7,6 +7,8 @@ use vhdkit::Error;
 use vhdkit::Guid;
 use vhdkit::parent::{Candidate, ChainGuard, ParentLocator, PathKind};
 
+mod common;
+
 const TYPE_VHDX: [u8; 16] = [
     // B04AEFB7-D19E-4A81-B789-25B8E9445913, first three fields little-endian (docs/sources.md R7).
     0xB7, 0xEF, 0x4A, 0xB0, 0x9E, 0xD1, 0x81, 0x4A, 0xB7, 0x89, 0x25, 0xB8, 0xE9, 0x44, 0x59, 0x13,
@@ -374,4 +376,130 @@ fn cycle_through_two_files_rejected() {
         g.enter(id(n)).unwrap();
     }
     assert!(g.enter(id(5)).is_err());
+}
+
+// Chain integration: an image opened with its parents through a caller-supplied opener. The images
+// are hand-built by `tests/common/mod.rs` (docs/sources.md R1 to R6, R8, R12), not captured.
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::unreadable_literal,
+    clippy::doc_markdown,
+    clippy::large_stack_arrays
+)]
+mod chain {
+    use super::common::{self, ImageBuilder, MB, PathOpener, braced, locator};
+    use vhdkit::disk::{Image, OpenOptions};
+    use vhdkit::parent::PathKind::{AbsoluteWin32, Relative, Volume};
+    use vhdkit::{Error, Guid};
+
+    /// A 4 MB file with the given identities whose parent (if any) is the file named `parent` and
+    /// whose recorded linkage is `linkage`.
+    fn file(data_write: u8, disk_id: u8, parent: Option<(&str, Guid)>) -> Vec<u8> {
+        let mut b = ImageBuilder::new(4 * MB, 1 << 20, 512);
+        if let Some((path, linkage)) = parent {
+            b = b.differencing(locator(&[
+                ("parent_linkage", &braced(linkage)),
+                ("relative_path", path),
+            ]));
+        }
+        b.data_write = common::guid(data_write);
+        b.disk_id = common::guid(disk_id);
+        b.build()
+    }
+
+    fn open<'a>(
+        child: &'a [u8],
+        files: Vec<(&'static str, &'a [u8])>,
+        options: &OpenOptions,
+    ) -> Result<Image<&'a [u8]>, Error> {
+        Image::open_chain(child, options, &mut PathOpener::new(files))
+    }
+
+    #[test]
+    fn chain_linkage_mismatch_refused() {
+        let root = file(0x20, 0x21, None);
+        // The child records 0x99, the root's DataWriteGuid is 0x20.
+        let child = file(0x10, 0x11, Some(("root.vhdx", common::guid(0x99))));
+        let err = open(&child, vec![("root.vhdx", &root)], &OpenOptions::new())
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            Error::Invalid("parent DataWriteGuid does not match the linkage")
+        );
+        let child = file(0x10, 0x11, Some(("root.vhdx", common::guid(0x20))));
+        let image = open(&child, vec![("root.vhdx", &root)], &OpenOptions::new()).unwrap();
+        assert!(image.parent().is_some());
+    }
+
+    #[test]
+    fn chain_parent_not_found_is_an_error() {
+        let child = file(0x10, 0x11, Some(("root.vhdx", common::guid(0x20))));
+        let err = open(&child, vec![], &OpenOptions::new()).err().unwrap();
+        assert_eq!(err, Error::Invalid("parent not found"));
+    }
+
+    #[test]
+    fn chain_self_referencing_rejected() {
+        // The child names itself: its linkage is its own DataWriteGuid and the opener hands the
+        // same bytes back.
+        let child = file(0x10, 0x11, Some(("me.vhdx", common::guid(0x10))));
+        let err = open(&child, vec![("me.vhdx", &child)], &OpenOptions::new())
+            .err()
+            .unwrap();
+        assert_eq!(err, Error::Corrupt("parent chain loop"));
+    }
+
+    #[test]
+    fn chain_cycle_through_two_files_rejected() {
+        let a = file(0x10, 0x11, Some(("b.vhdx", common::guid(0x20))));
+        let b = file(0x20, 0x21, Some(("a.vhdx", common::guid(0x10))));
+        let err = open(
+            &a,
+            vec![("a.vhdx", &a), ("b.vhdx", &b)],
+            &OpenOptions::new(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err, Error::Corrupt("parent chain loop"));
+    }
+
+    #[test]
+    fn chain_depth_cap_enforced() {
+        let root = file(0x30, 0x31, None);
+        let mid = file(0x20, 0x21, Some(("root.vhdx", common::guid(0x30))));
+        let top = file(0x10, 0x11, Some(("mid.vhdx", common::guid(0x20))));
+        let files = || vec![("mid.vhdx", mid.as_slice()), ("root.vhdx", root.as_slice())];
+        // Three files: a cap of 3 allows it, a cap of 2 does not.
+        let image = open(&top, files(), &OpenOptions::new().with_max_chain_depth(3)).unwrap();
+        let depth = std::iter::successors(Some(&image), |i| i.parent()).count();
+        assert_eq!(depth, 3);
+        let err = open(&top, files(), &OpenOptions::new().with_max_chain_depth(2))
+            .err()
+            .unwrap();
+        assert_eq!(err, Error::Limit("parent chain depth"));
+    }
+
+    #[test]
+    fn chain_candidates_reach_the_opener_in_spec_order() {
+        let root = file(0x20, 0x21, None);
+        let mut b = ImageBuilder::new(4 * MB, 1 << 20, 512).differencing(locator(&[
+            ("absolute_win32_path", r"C:\abs.vhdx"),
+            ("parent_linkage", &braced(common::guid(0x20))),
+            ("volume_path", r"\\?\Volume{1}\vol.vhdx"),
+            ("relative_path", "rel.vhdx"),
+        ]));
+        b.data_write = common::guid(0x10);
+        let child = b.build();
+        let mut opener = PathOpener::new(vec![("vol.vhdx", root.as_slice())]);
+        // Only the relative path is looked up by name here; none matches, so the opener is asked once
+        // with all three candidates in the order of 2.6.2.6.3.
+        let err = Image::open_chain(child.as_slice(), &OpenOptions::new(), &mut opener)
+            .err()
+            .unwrap();
+        assert_eq!(err, Error::Invalid("parent not found"));
+        let kinds: Vec<_> = opener.asked[0].iter().map(|(k, _)| *k).collect();
+        assert_eq!(kinds, [Relative, Volume, AbsoluteWin32]);
+    }
 }

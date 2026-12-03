@@ -477,7 +477,13 @@ impl Bat {
                 let e = self.bitmap_entry(source, index / (ratio + 1))?;
                 e.file_offset.map(|o| (o, SECTOR_BITMAP_BLOCK_SIZE))
             } else {
-                let e = self.payload_entry(source, index - index / (ratio + 1))?;
+                let payload = index - index / (ratio + 1);
+                if payload >= self.geometry.payload_blocks() {
+                    // The last chunk of a differencing image is padded with entries past the last
+                    // payload block (2.5: the table must reach the last sector bitmap block).
+                    continue;
+                }
+                let e = self.payload_entry(source, payload)?;
                 e.file_offset.map(|o| (o, block))
             };
             if let Some(extent) = located {

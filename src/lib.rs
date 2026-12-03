@@ -15,6 +15,7 @@ pub mod crc32c;
 pub mod disk;
 pub mod guid;
 pub mod header;
+pub mod inspect;
 pub mod log;
 pub mod meta;
 pub mod parent;

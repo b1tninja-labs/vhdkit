@@ -1,22 +1,236 @@
-//! Differencing images: sector bitmap and reads (MS-VHDX 2.4, 2.5.1.1, 2.5.1.2). Stubs for unbuilt
-//! rows of `ROADMAP.md` (M4).
+//! Differencing images: sector bitmap and reads (MS-VHDX 2.4, 2.5.1.1, 2.5.1.2; vhdx.diff.*). Images
+//! are hand-built by `tests/common/mod.rs` from the layouts R1 to R6, R8 and R12 of
+//! `docs/sources.md`; the specification has no structure example (section 3 is "None"), so none is a
+//! capture of an image written by Windows. A child here is a 4 MB disk of 1 MB blocks with
+//! 512-byte sectors: chunk ratio 4096, one sector bitmap block, its entry at BAT index 4096.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::unreadable_literal,
+    clippy::doc_markdown,
+    clippy::large_stack_arrays,
+    clippy::too_many_lines,
+    clippy::items_after_statements,
+    clippy::unused_self
+)]
+
+mod common;
+
+use common::{ImageBuilder, MB, PathOpener, STATE_PARTIALLY_PRESENT, braced, locator};
+use vhdkit::Error;
+use vhdkit::disk::{Extent, Image, OpenOptions};
+
+const SECTOR: u64 = 512;
+
+fn child(parent_linkage: vhdkit::Guid) -> ImageBuilder {
+    ImageBuilder::new(4 * MB, 1 << 20, 512).differencing(locator(&[
+        ("parent_linkage", &braced(parent_linkage)),
+        ("relative_path", "parent.vhdx"),
+    ]))
+}
+
+fn open(img: &[u8]) -> Image<&[u8]> {
+    Image::open(img, &OpenOptions::new()).unwrap()
+}
+
+fn plan(image: &Image<&[u8]>, offset: u64, len: u64) -> Vec<Extent> {
+    image
+        .plan_read(offset, len)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
 
 #[test]
-#[ignore = "vhdx.diff.bitmap: not built (M4)"]
-fn bitmap_bit_order() {}
+fn bitmap_bit_order() {
+    let mut b = child(common::guid(1));
+    let m0 = b.present_block(0, |_| 0x55);
+    b.set_payload(0, STATE_PARTIALLY_PRESENT, m0);
+    // Bits 0 and 2 of byte 0 are set: sectors 0 and 2 come from this file (2.4: bit 0 of byte 0 is
+    // the first sector; 1 means this file), every other sector from the parent.
+    b.set_bitmap(0, &[0b0000_0101]);
+    let img = b.build();
+    let image = open(&img);
+    assert_eq!(
+        plan(&image, 0, MB),
+        [
+            Extent::File {
+                offset: m0 * MB,
+                len: SECTOR
+            },
+            Extent::Parent { len: SECTOR },
+            Extent::File {
+                offset: m0 * MB + 2 * SECTOR,
+                len: SECTOR
+            },
+            Extent::Parent {
+                len: MB - 3 * SECTOR
+            },
+        ]
+    );
+    // Bit 7 of byte 0 is the eighth sector, bit 0 of byte 1 the ninth.
+    let mut b = child(common::guid(1));
+    let m0 = b.present_block(0, |_| 0x55);
+    b.set_payload(0, STATE_PARTIALLY_PRESENT, m0);
+    b.set_bitmap(0, &[0b1000_0000, 0b0000_0001]);
+    let img = b.build();
+    let image = open(&img);
+    assert_eq!(
+        plan(&image, 7 * SECTOR, 3 * SECTOR),
+        [
+            Extent::File {
+                offset: m0 * MB + 7 * SECTOR,
+                len: 2 * SECTOR
+            },
+            Extent::Parent { len: SECTOR },
+        ]
+    );
+}
 
 #[test]
-#[ignore = "vhdx.diff.bitmap: not built (M4)"]
-fn partially_present_without_bitmap_is_corrupt() {}
+fn partially_present_without_bitmap_is_corrupt() {
+    let mut b = child(common::guid(1));
+    let m0 = b.present_block(0, |_| 0x55);
+    b.set_payload(0, STATE_PARTIALLY_PRESENT, m0);
+    // No sector bitmap block is allocated (2.5.1.1 requires one).
+    let img = b.build();
+    let image = open(&img);
+    let first = image.plan_read(0, MB).unwrap().next().unwrap();
+    assert!(matches!(first, Err(Error::Invalid(_) | Error::Corrupt(_))));
+    let mut buf = [0u8; 4];
+    assert!(image.read_at(0, &mut buf).is_err());
+}
 
 #[test]
-#[ignore = "vhdx.diff.bitmap: not built (M4)"]
-fn fully_present_ignores_bitmap() {}
+fn fully_present_ignores_bitmap() {
+    // The bitmap is all zeros, which would mean "from the parent" for every sector if it were read.
+    for bitmap_present in [true, false] {
+        let mut b = child(common::guid(1));
+        let m1 = b.present_block(1, |_| 0x66);
+        if bitmap_present {
+            b.set_bitmap(0, &[0u8; 64]);
+        }
+        let img = b.build();
+        let image = open(&img);
+        assert_eq!(
+            plan(&image, MB, MB),
+            [Extent::File {
+                offset: m1 * MB,
+                len: MB
+            }],
+            "bitmap present: {bitmap_present}"
+        );
+    }
+}
 
 #[test]
-#[ignore = "vhdx.diff.reads: not built (M4)"]
-fn mixed_block_splits_into_file_and_parent_extents() {}
+fn mixed_block_splits_into_file_and_parent_extents() {
+    let mut b = child(common::guid(1));
+    let m0 = b.present_block(0, |_| 0x55);
+    b.set_payload(0, STATE_PARTIALLY_PRESENT, m0);
+    // Sectors 0 to 7 (one byte of 0xFF) come from this file.
+    b.set_bitmap(0, &[0xFF]);
+    let img = b.build();
+    let image = open(&img);
+    // Block 1 is not present: Parent, merged with the parent run that ends block 0.
+    assert_eq!(
+        plan(&image, 0, 2 * MB),
+        [
+            Extent::File {
+                offset: m0 * MB,
+                len: 8 * SECTOR
+            },
+            Extent::Parent {
+                len: 2 * MB - 8 * SECTOR
+            },
+        ]
+    );
+    // A range that starts inside a sector keeps its byte alignment.
+    assert_eq!(
+        plan(&image, 100, 4096),
+        [
+            Extent::File {
+                offset: m0 * MB + 100,
+                len: 4096 - 100
+            },
+            Extent::Parent { len: 100 },
+        ]
+    );
+}
 
 #[test]
-#[ignore = "vhdx.diff.reads: not built (M4)"]
-fn sector_size_mismatch_rejected() {}
+fn sector_size_mismatch_rejected() {
+    // The parent has 4096-byte sectors, the child 512 (2.6.2.4: a differencing disk and its parent
+    // must agree on the logical sector size).
+    let mut parent = ImageBuilder::new(4 * MB, 1 << 20, 4096);
+    parent.data_write = common::guid(0x20);
+    parent.disk_id = common::guid(0x21);
+    let parent_img = parent.build();
+    let child_img = child(common::guid(0x20)).build();
+    let mut opener = PathOpener::new(vec![("parent.vhdx", parent_img.as_slice())]);
+    let err = Image::open_chain(child_img.as_slice(), &OpenOptions::new(), &mut opener)
+        .err()
+        .unwrap();
+    assert_eq!(err, Error::Invalid("parent logical sector size differs"));
+
+    // The same parent with 512-byte sectors opens.
+    let mut parent = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    parent.data_write = common::guid(0x20);
+    parent.disk_id = common::guid(0x21);
+    let parent_img = parent.build();
+    let mut opener = PathOpener::new(vec![("parent.vhdx", parent_img.as_slice())]);
+    assert!(Image::open_chain(child_img.as_slice(), &OpenOptions::new(), &mut opener).is_ok());
+}
+
+#[test]
+fn chain_reads_serve_parent_extents_from_the_parent() {
+    // Parent: a pattern in blocks 0 and 1, zeros elsewhere.
+    let mut parent = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    parent.data_write = common::guid(0x20);
+    parent.disk_id = common::guid(0x21);
+    parent.present_block(0, |i| (i % 13) as u8 + 1);
+    parent.present_block(1, |i| (i % 17) as u8 + 1);
+    let parent_img = parent.build();
+    // Child: block 0 partially present (sectors 0 to 7 from the child, 0xC0), block 1 not present,
+    // block 2 fully present (0xC2), block 3 zero.
+    let mut b = child(common::guid(0x20));
+    let m0 = b.present_block(0, |_| 0xC0);
+    b.set_payload(0, STATE_PARTIALLY_PRESENT, m0);
+    b.set_bitmap(0, &[0xFF]);
+    b.present_block(2, |_| 0xC2);
+    b.set_payload(3, common::STATE_ZERO, 0);
+    let child_img = b.build();
+    let mut opener = PathOpener::new(vec![("parent.vhdx", parent_img.as_slice())]);
+    let image = Image::open_chain(child_img.as_slice(), &OpenOptions::new(), &mut opener).unwrap();
+    assert!(image.parent().is_some());
+    let mut buf = vec![0u8; 4 << 20];
+    image.read_at(0, &mut buf).unwrap();
+    for (i, &x) in buf.iter().enumerate() {
+        let expect = match (i >> 20, i % (1 << 20)) {
+            (0, o) if o < 4096 => 0xC0,
+            (0, o) => (o % 13) as u8 + 1,
+            (1, o) => (o % 17) as u8 + 1,
+            (2, _) => 0xC2,
+            _ => 0,
+        };
+        assert_eq!(x, expect, "byte {i}");
+    }
+    // Without the chain the parent extents cannot be served.
+    let lone = open(&child_img);
+    let mut small = [0u8; 8];
+    assert!(matches!(
+        lone.read_at(8 * SECTOR + 4096, &mut small),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn whole_table_scan_accepts_the_padded_last_chunk() {
+    // A differencing BAT has one full chunk of entries (4096 payload + 1 bitmap) although the disk
+    // has 4 blocks (2.5); the entries past the last block are padding and are not payload entries.
+    let mut b = child(common::guid(1));
+    let m0 = b.present_block(0, |_| 0x55);
+    b.set_payload(0, STATE_PARTIALLY_PRESENT, m0);
+    b.set_bitmap(0, &[0xFF]);
+    let img = b.build();
+    open(&img).validate_bat(1 << 20, 1 << 10).unwrap();
+}

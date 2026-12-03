@@ -220,3 +220,25 @@ vectors taken from a published document remain the CRC-32C ones.
   not enforced, to stay lenient on real images); the count is checked against the item length before any Vec is sized;
   `ChainGuard` returns `Corrupt` for a repeated identity and `Limit` over the cap (`DEFAULT_MAX_DEPTH` 64, a placeholder
   for D6).
+
+## Wave 2 build (2026-12-03): the reader
+
+All images are **derived**, built by the test builders from R1 to R6, R8 and R12; none is from a real image.
+
+- Fixed versus dynamic is not a field of the format. `inspect` says `Fixed` when `LeaveBlockAllocated` is set and every
+  scanned payload entry is fully present, `Dynamic` when the flag is clear or a scanned block is not fully present, and
+  `Undetermined` when the flag is set and the scan cap stopped early.
+- Undefined and unmapped blocks read as zeros, in differencing images too (the zeros policy, 2.5.1.1 note 11).
+- Sector bitmap (2.4): bit 0 of byte 0 is the first sector; 1 reads from this file, 0 from the parent. A partially
+  present block splits at sector granularity and a range starting inside a sector keeps its byte alignment.
+- A log that needs replay is refused with `Unsupported` unless replay is requested; replay is in memory and the source
+  is never written (a test compares the image bytes before and after).
+- Chain: iterative, identity fed to `ChainGuard` is each file's Virtual Disk ID (which also catches two copies of one
+  file); a parent not found is `Invalid`; a parent shorter than its child fails at read time with the parent's range
+  error (open question: zeros or error). `Image::open` does not run `validate_bat` (one read per entry); callers ask.
+- Defaults for the owner (D6): chain depth 64, file length 2^50, `inspect` budget 8 MiB read and 4,096 entries scanned.
+- Bug found by the reader and fixed in `Bat::validate_all`: the last chunk of a differencing BAT is padded with entries
+  past the last payload block, and the scan read them as payload blocks, refusing every valid differencing image whose
+  block count is not a multiple of the chunk ratio. Regression test `diff::whole_table_scan_accepts_the_padded_last_chunk`.
+- Weaker than the rows claim: `vhdx.hostile.alloc` has no allocator count (see ROADMAP); `vhdx.hostile.truncate` flips
+  the bytes of the small structures, not every byte of the BAT or payload.

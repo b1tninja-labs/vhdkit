@@ -1,0 +1,11 @@
+vhdkit
+Copyright 2026 Justin Capella
+
+This product includes software developed as part of an RFC-anchored protocol SDK portfolio.
+Specification text referenced by this project is the work of its authors and is cited by
+document number and section; no normative text is redistributed here beyond short identifiers.
+
+The layouts come from [MS-VHDX] (Virtual Hard Disk v2 (VHDX) File Format), read from the
+published document. The CRC-32C test vectors are the examples of RFC 7143 Appendix A.4 (the
+successor of RFC 3720 Appendix B.4). No third-party VHD or VHDX implementation is wrapped or
+copied from.

@@ -1,0 +1,155 @@
+# vhdkit sources: the specification spine
+
+Updated 2026-12-03 (M0 recovery added at the end; first written 2026-12-02). **Read** means the text was read from the corpus for this project; **not found** means a name search
+of `D:\reference` found nothing; **unread** means present but not read. Nothing here quotes a specification, and every
+claim in `PLAN.md` and `ROADMAP.md` comes from the text listed below, not from memory.
+
+## How the corpus was reached
+
+- `D:\reference\openspecs` (`sections.sqlite`, 70 documents, opened read-only with `mode=ro`) **does not hold
+  [MS-VHDX]**. Its `catalog.json` lists the document's title and learn.microsoft.com URL, but the sqlite has zero
+  sections for it and there is no `pages\MS-VHDX`.
+- The document is in the separate Open Specifications import `D:\reference\msos\extracted\ms-vhdx.json`: 38 pages,
+  extracted with `pdftotext 4.00`, segmented by the PDF bookmarks into 53 sections (sha256
+  `8d32c55b3e54d41b2509d39419eee3d4fb1380fc80366e193103f819d0f0801f`). The `primarysource` tools offered in this session
+  do not include an `openspecs` collection, so this file was read directly, with Python in isolated mode (`-I`), the
+  text dumped to `C:\scratch-r22\vhdx.txt` (scratch, outside the repository) and read in full.
+- Name search of `D:\reference` (file names and a `msos` index grep) for `vhd`, `virtual hard`, `virtual disk`:
+  only `ms-vhdx.json`, plus [MS-RSVD] (`ms-rsvd.json`, a remote shared virtual disk protocol; not read for file-format
+  content).
+
+## Documents
+
+| Document | Used for | State |
+|---|---|---|
+| [MS-VHDX] Virtual Hard Disk v2 (VHDX) File Format | Everything in `ROADMAP.md` rows `vhdx.*` | **Read in full as text:** sections 1 to 1.7, 2, 2.1, 2.2, 2.2.1, 2.2.2, 2.2.2.1, 2.2.3 to 2.2.3.2, 2.3 to 2.3.3, 2.4, 2.5, 2.5.1 to 2.5.1.2, 2.6 to 2.6.2.6.3, 3 ("None"), 4 (empty; 4.2 "None"), 5 (Appendix A product behaviour, notes 1 to 12), 6, 7. Sections 1 and 2 are the normative ones (section 1 text says so) |
+| Microsoft *Virtual Hard Disk Image Format Specification* (legacy VHD: footer, dynamic disk header, BAT, differencing) | the `vhd.*` rows if D2 says in | **Not found** under `D:\reference`. Nothing about the VHD layout is stated in this project; the only VHD facts are that [MS-VHDX] 2.6.2.6.1 gives VHD as an example parent-locator type and 2.6.2.6.3 describes only the VHDX locator type |
+| CRC-32C (Castagnoli93) | the checksum in [MS-VHDX] section 2 | Named as the CRC for every structure; polynomial 0x1EDC6F41 stated in 2. The paper is not in the corpus and was not read; the algorithm and the vectors are RFC 7143 13.1 and A.4 (see "M0 recovery", CRC-32C) |
+| [MS-RSVD] | VHD Set and shared virtual disks | present in `msos`; matches a search for "VHD Set"; **not read** for this project. The `.vhds` file format is therefore a non-goal |
+| [MS-WDSOSD] 2.2.6 | none; `PORTFOLIO.md` cites it to separate `DEP_IMAGE_VHD` from `DEP_IMAGE_WIM` | not read here |
+
+## What the extraction lost (read this before coding)
+
+**Resolved on 2026-12-03 by "M0 recovery" below, except the GUID byte order, which the specification does not state.**
+When this section was written, the extracted text (`ms-vhdx.json`) had no figures and no typeset equations, so the
+following were **unread**, not "absent":
+
+- All bit and byte layout figures (Figures 1 to 7). Field **order** is visible in the flattened text; field **offsets**
+  within the headers, region table, log entry, descriptors, metadata table, and parent locator are not stated in words
+  (the text gives sizes, and the header's 4,016-byte reserved span). The header-field order in the flattened text is
+  also visibly out of sequence for `LogVersion`, `Version` and `Checksum`, so do not derive offsets from it.
+- The equations in 2.5 for the number of payload blocks, sector bitmap blocks and total BAT entries (the sentences
+  that introduce them are present; the formulas are not). The text reads "223" for the number of sectors per sector
+  bitmap block; the exponent was lost in extraction, so this is **not** taken from the page. It is derivable from the
+  stated facts that a bitmap block is 1 MB and holds one bit per sector, and the derivation must be checked against
+  the figure.
+- GUIDs: the known region and metadata-item GUIDs are printed in the tables of 2.2.3.2 and 2.6.2 with the group
+  breaks lost or shifted (for example `2DC27766-F623-4200-9D64115E9BFD4A08`). The GUID byte order on disk is **not
+  stated in the sections read**; settle it from the PDF before M1.
+- Section 3, "Structure Examples", says "None": there is **no specification test vector** for [MS-VHDX]. All vectors
+  are hand-built from the layouts or come from an owner-supplied real image, and each test must say which.
+- The log section's replay procedure (2.3.3) is read as an eight-step list; the extraction preserved the steps.
+- Section 4, Security, holds only "None" headings; the hostile-input stance is this project's, not the specification's.
+
+## Spec statements that shape the design (all read, section in brackets)
+
+- All multibyte values are little-endian; integers are unsigned unless stated [2].
+- Every object in the file is 1 MB aligned (header section excepted: it is the first 1 MB) [2.1].
+- The header section is 1 MB: file type identifier, two headers, two region table copies, each 64 KB [2.2]; headers at
+  64 KB and 128 KB, 4 KB each [2.2.2]; region tables at 192 KB and 256 KB [2.2.3].
+- Read-only access cannot read the virtual disk without replaying the log in memory [5, note 5 on 2.3.3]. This is the
+  basis for the "in memory, on request, never write" rule.
+- An implementation must refuse a required-but-unknown region or metadata item [2.2, 2.2.3.2, 2.6.1.2].
+- A block state may leak stale host data when read back; the notes say returning previously present data "could result
+  in private data being leaked" [5, note 11 on 2.5.1.1]. This is the basis for the zeros policy in `vhdx.read.states`.
+
+## Not found
+
+- The legacy VHD file format specification (see above).
+- A published VHD Set (`.vhds`) file-format text; only the remote protocol [MS-RSVD] exists in the corpus.
+
+## Unverified
+
+- Whether crates named `vhdkit`, `vhdx`, `vhdwire` or `vhdxwire` exist on crates.io, PyPI or GitHub (not checked; nothing
+  may be fetched in this round).
+- Whether any Microsoft patent promise covers [MS-VHDX] (not checked).
+- The GUID byte order on disk (see "M0 recovery", item R7): the specification is silent; the crate assumes the [MS-DTYP]
+  packet representation and no real image has confirmed it.
+- Whether "64 TB" in 2.6.2.2 means 2^40-byte terabytes (assumed, R9).
+- Whether `parent_linkage2` may be present: 2.6.2.6.3 reads "parent_linkage2 can't be present" in the PDF text (R10).
+
+## M0 recovery (2026-12-03)
+
+Closes `ROADMAP.md` row `vhdx.spec.figures`, except R7.
+
+### How it was read
+
+- The PDF is `[MS-VHDX].pdf` inside `D:\reference\msos\zips\windows.zip` (38 pages, footer "[MS-VHDX] - v20240423",
+  release April 23, 2024). It was unpacked with Python `zipfile` to `C:\scratch-r22\pdf\vhdx.pdf` (scratch, outside the
+  repository).
+- `pdftotext` here is xpdf 4.00. `-layout` keeps column positions; `-raw` keeps content-stream order, which gives each
+  figure's rows in order (one row of text per 32-bit row of the figure, `...` for the continuation rows of a wide field).
+  The bit ruler of every figure runs 0 to 31 from left to right, and 2 says bit 0 is the least significant bit of the
+  least significant byte, so a row left to right is increasing byte address.
+- The PDF holds 12 raster images (RGB, Flate). They were decoded with Python `zlib` into PNG files in
+  `C:\scratch-r22\pdf\img` and viewed with the Read tool. The Read tool's own PDF rendering is unavailable here
+  (`pdftoppm` is not installed), so this is the route that worked. They are Figure 1 (logical layout, p.7), Figure 2
+  (file layout example, p.7), Figure 3 (header section: file type identifier 0, header 1 at 64 KB, header 2 at 128 KB,
+  region table 1 at 192 KB, region table 2 at 256 KB, reserved from 320 KB to 1 MB, p.10), Figure 4 (log layout, a ring
+  with tail and head, p.15), Figure 5 (log entry layout, p.16), Figure 6 (BAT layout, p.21), Figure 7 (metadata region
+  layout, p.26) and five equation images on p.22.
+- The bit-layout figures are vector drawings, so their text was extractable; what was lost was only their geometry. Offsets
+  below are the running sum of the row sizes in figure order. Each is cross-checked against a size the prose states.
+
+### Facts recovered
+
+| # | Fact | Section, page | Cross-check |
+|---|---|---|---|
+| R1 | Chunk ratio = 2^23 * LogicalSectorSize / BlockSize. The exponent in the prose "223" is **23**, i.e. 2^23 sectors per sector bitmap block | 2.4, 2.5 (equation image, p.22); prose p.21 | 1 MB * 8 bits = 2^23 bits, one per sector (2.4); the ratio is an integer of at least 16 for every legal size pair |
+| R2 | Payload blocks = Ceil(VirtualDiskSize / BlockSize) | 2.5 (equation image, p.22) | |
+| R3 | Sector bitmap blocks = Ceil(payload blocks / chunk ratio) | 2.5 (equation image, p.22) | |
+| R4 | Total BAT entries, fixed or dynamic = payload blocks + Fl((payload blocks - 1) / chunk ratio); differencing = sector bitmap blocks * (chunk ratio + 1) | 2.5 (equation images, p.22) | Prose: for fixed and dynamic the last entry locates the last payload block, for differencing the last sector bitmap block; both equations equal the interleave index of that block plus one (Figure 6) |
+| R5 | BAT interleave: payload block n at index n + Fl(n / ratio); sector bitmap block c at index c * (ratio + 1) + ratio. Figure 6 with ratio 4 reads PB0 PB1 PB2 PB3 SB0 PB4 PB5 PB6 PB7 SB1 | 2.5, Figure 6 (p.21) | R4 |
+| R6 | Offsets within each structure (bytes): **file type identifier** Signature 0 (8), Creator 8 (512); **header** Signature 0 (4), Checksum 4 (4), SequenceNumber 8 (8), FileWriteGuid 16 (16), DataWriteGuid 32 (16), LogGuid 48 (16), LogVersion 64 (2), Version 66 (2), LogLength 68 (4), LogOffset 72 (8), Reserved 80 (4016); **region table header** Signature 0, Checksum 4, EntryCount 8, Reserved 12 (4 each); **region table entry** Guid 0 (16), FileOffset 16 (8), Length 24 (4), Required 28 (4); **log entry header** Signature 0, Checksum 4, EntryLength 8, Tail 12 (4 each), SequenceNumber 16 (8), DescriptorCount 24 (4), Reserved 28 (4), LogGuid 32 (16), FlushedFileOffset 48 (8), LastFileOffset 56 (8); **zero descriptor** ZeroSignature 0, Reserved 4, ZeroLength 8 (8), FileOffset 16 (8), SequenceNumber 24 (8); **data descriptor** DataSignature 0, TrailingBytes 4, LeadingBytes 8 (8), FileOffset 16 (8), SequenceNumber 24 (8); **data sector** DataSignature 0, SequenceHigh 4, Data 8 (4084), SequenceLow 4092; **metadata table header** Signature 0 (8), Reserved 8 (2), EntryCount 10 (2), Reserved2 12 (20); **metadata table entry** ItemId 0 (16), Offset 16, Length 20, flags 24 (bit 0 IsUser, bit 1 IsVirtualDisk, bit 2 IsRequired, 29 reserved bits), Reserved2 28; **File Parameters** BlockSize 0 (4), flags 4 (bit 0 LeaveBlockAllocated, bit 1 HasParent, 30 reserved); **Virtual Disk Size** 8 bytes; **Virtual Disk ID** 16; **Logical and Physical Sector Size** 4 each; **parent locator header** LocatorType 0 (16), Reserved 16 (2), KeyValueCount 18 (2); **parent locator entry** KeyOffset 0, ValueOffset 4 (4 each), KeyLength 8 (2), ValueLength 10 (2); **BAT entry** State bits 0 to 2, Reserved bits 3 to 19, FileOffsetMB bits 20 to 63 | 2.2.1, 2.2.2, 2.2.3.1, 2.2.3.2, 2.3.1.1 to 2.3.1.4, 2.5.1, 2.6.1.1, 2.6.1.2, 2.6.2.1 to 2.6.2.6.2 (figures, pp.10 to 31) | Header 80 + 4016 = 4096 (4-KB structure); log entry header 64 ("64-byte header", 2.3.1), descriptors 32 ("32-byte descriptors"), first descriptor sector 64 + 126 * 32 = 4096 and later ones 128 * 32 = 4096 (2.3.1); data sector 4 + 4 + 4084 + 4 = 4096; region entry 32 and header 16, so 2,047 entries fit in 64 KB (2.2.3.1); metadata header 32 and entry 32, so 32 + 2,047 * 32 = 65,536 = 64 KB exactly (2.6, 2.6.1.1); parent locator header 20 and entry 12 (2.6.2.6) |
+| R6a | The header field order in the flattened text is out of sequence only because the figure crosses a page break (pp.10 and 11); in content-stream order it is Signature, Checksum, SequenceNumber, FileWriteGuid, DataWriteGuid, LogGuid, LogVersion and Version on one row (LogVersion left, so lower address), LogLength, LogOffset, Reserved | 2.2.2 (p.10 to 11) | R6 sums |
+| R6b | Signatures are text in byte order: `vhdxfile`, `head`, `regi`, `loge`, `zero`, `desc`, `data`, `metadata` ("UTF-8 characters are not multibyte values and are not stored in little-endian format", 2); `Required` and flag fields are little-endian words | 2, 2.2.1 to 2.6.1.1 | the hex values the text prints (for example 0x68656164 for `head`) are the characters read as a big-endian number |
+| R7 | **GUID byte order is not stated.** 2.2.3.2 says only "a GUID in binary form". The crate assumes the packet representation of [MS-DTYP] 2.3.4.2 (read from `D:\reference\msos\extracted\ms-dtyp.json`, p.32): Data1, Data2 and Data3 little-endian, Data4 as eight bytes in order. **Unverified**; needs an owner-supplied real image or another Microsoft document that states it | 2.2.3.2; [MS-DTYP] 2.3.4.2 | none |
+| R8 | Known region GUIDs: BAT 2DC27766-F623-4200-9D64-115E9BFD4A08, metadata 8B7CA206-4790-4B9A-B8FE-575F050F886E, both required. Known metadata items (IsUser, IsVirtualDisk, IsRequired): File Parameters CAA16737-FA36-4D43-B3B6-33F0AA44E76B (False, False, True); Virtual Disk Size 2FA54224-CD1B-4876-B211-5DBED83BF4B8 (False, True, True); Virtual Disk ID BECA12AB-B2E6-4523-93EF-C309E000C746 (False, True, True); Logical Sector Size 8141BF1D-A96F-4709-BA47-F233A8FAAB5F (False, True, True); Physical Sector Size CDA348C7-445D-4471-9CC9-E9885251C556 (False, True, True); Parent Locator A8D35F2D-B30B-454D-ABF7-D3D84834AB0C (False, False, True). VHDX parent locator type B04AEFB7-D19E-4A81-B789-25B8E9445913 | 2.2.3.2 (p.14), 2.6.2 (p.28), 2.6.2.6.3 (p.31) | the group breaks that the extraction shifted are fixed by the `-raw` order, where each name is followed by its three GUID lines; the six GUIDs are in the table's row order |
+| R9 | "At most 64 TB" is read as 64 * 2^40 bytes: the document uses binary units throughout (64-KB table, 4-KB sectors, 1-MB alignment). **Interpretation, unverified** | 2.6.2.2 | |
+| R10 | 2.6.2.6.3 prints "The parent_linkage entry MUST be present, and parent_linkage2 can't be present" (sic). Appendix A note 12 says the second field exists so the parent's write GUID can be changed during a merge, which only makes sense if it can be present. `ROADMAP.md` treats it as optional. **Unverified** | 2.6.2.6.3, Appendix A <12> | |
+| R11 | Metadata table flag names: A = IsUser, B = IsVirtualDisk, C = IsRequired (one bit each, in that order from bit 0) | 2.6.1.2 | |
+| R12 | Sector bitmap BAT entry states: 0 SB_BLOCK_NOT_PRESENT, 6 SB_BLOCK_PRESENT, 1 to 5 and 7 reserved. Payload states: 0 not present, 1 undefined, 2 zero, 3 unmapped, 6 fully present, 7 partially present, 4 and 5 reserved | 2.5.1.1, 2.5.1.2 | |
+
+### Choices made where the specification is silent
+
+These are the crate's, each tested and named in `ROADMAP.md`.
+
+- Two valid headers with equal SequenceNumber: neither is "greater", so there is no current header and the open fails as
+  corrupt (2.2.2 reading). A writer never produces it, since it adds one.
+- A virtual disk size of zero is refused (2.5 needs a last payload block).
+- Reserved BAT entry bits (3 to 19) must be zero; a set bit is an error (2.5.1 says MUST be 0).
+- A non-empty log must start at or after 1 MB, the end of the header section (2.2.2: it must not overlap other
+  structures). Reserved bits of the File Parameters flags are ignored (2.6.2.1 says MUST be 0, with no "ignored").
+
+### CRC-32C
+
+- The polynomial is named in [MS-VHDX] 2 as 0x1EDC6F41. The algorithm and the vectors are taken from the iSCSI RFC. The
+  RFC library of the `primarysource` server was empty in this session and `python -m rfclib` is not installed, so the
+  text was read with line ranges from the mirror `D:\reference\rfc\mirror\rfc`: RFC 7143 section 13.1 (generator
+  0x11edc6f41, the complement-divide-complement process, "same results as the following process") and Appendix A.4 (CRC
+  examples, listed as digest bytes); RFC 3720 section 12.1 and Appendix B.4 give the same text and are **obsolete**
+  (RFC 7143 obsoletes them).
+- Vectors in `tests/crc.rs` (RFC 7143 A.4): 32 zero bytes `aa 36 91 8a`, 32 bytes of ones `43 ab a8 62`, 00..1f
+  `4e 79 dd 46`, 1f..00 `5c db 3f 11`, and the 48-byte iSCSI Read (10) PDU `56 3a 96 d9`. The RFC lists the digest bytes;
+  the little-endian reading of those bytes is the value the reflected algorithm returns, and the tests pass on that
+  reading.
+- The well-known check value of the ASCII string `123456789` is **not** used: a search of the RFC mirror for it found
+  nothing, so there is no citation for it in the corpus.
+
+### Still not read
+
+- [MS-VHDX] has no structure example (section 3 says "None"), so no test vector comes from the specification: every
+  header and BAT value in the tests is hand-built from R1 to R6, and says so in its test file. The only vectors taken from
+  a published document are the CRC-32C ones above.
+- No real VHDX image was available, so nothing was checked against an image written by Windows. R7 stays open until one
+  is read.

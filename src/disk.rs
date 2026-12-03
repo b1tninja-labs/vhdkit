@@ -24,7 +24,7 @@ use core::fmt;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::bat::{Bat, Geometry, PayloadState};
+use crate::bat::{Bat, EntryWindow, Geometry, PayloadState};
 use crate::header::{self, FileTypeIdentifier, Header};
 use crate::log::{self, Overlay, ReplayLimits};
 use crate::meta::Metadata;
@@ -529,6 +529,7 @@ impl<S: ByteSource> Image<S> {
             pos: offset,
             end,
             pending: None,
+            window: EntryWindow::new(),
         })
     }
 
@@ -577,12 +578,14 @@ impl<S: ByteSource> Image<S> {
     }
 
     /// The extent for the part of the block at `pos` that ends by `end`.
-    fn next_piece(&self, pos: u64, end: u64) -> Result<Extent, Error> {
+    fn next_piece(&self, pos: u64, end: u64, window: &mut EntryWindow) -> Result<Extent, Error> {
         let block_size = u64::from(self.block_size());
         let block = pos / block_size;
         let within = pos % block_size;
         let len = (block_size - within).min(end - pos);
-        let entry = self.bat.payload_entry(&self.backing, block)?;
+        let entry = self
+            .bat
+            .payload_entry_windowed(&self.backing, block, window)?;
         Ok(match entry.state {
             PayloadState::NotPresent if self.has_parent() => Extent::Parent { len },
             PayloadState::NotPresent
@@ -662,6 +665,7 @@ pub struct Plan<'a, S> {
     pos: u64,
     end: u64,
     pending: Option<Extent>,
+    window: EntryWindow,
 }
 
 impl<S> fmt::Debug for Plan<'_, S> {
@@ -683,7 +687,7 @@ impl<S: ByteSource> Iterator for Plan<'_, S> {
             if self.pos >= self.end {
                 return self.pending.take().map(Ok);
             }
-            let piece = match self.image.next_piece(self.pos, self.end) {
+            let piece = match self.image.next_piece(self.pos, self.end, &mut self.window) {
                 Ok(p) => p,
                 Err(e) => {
                     self.pos = self.end;

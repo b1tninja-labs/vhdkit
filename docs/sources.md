@@ -152,3 +152,71 @@ These are the crate's, each tested and named in `ROADMAP.md`.
   a published document are the CRC-32C ones above.
 - No real VHDX image was available, so nothing was checked against an image written by Windows. R7 stays open until one
   is read.
+
+## Wave 1 build (2026-12-03): what the code reads and the choices it makes
+
+Sections re-read from `ms-vhdx.json` while building: 2.2.3 to 2.2.3.2 (region table), 2.3.1 to 2.3.3 (log), 2.5.1 to
+2.5.1.2 (BAT entries), 2.6.1.1, 2.6.1.2, 2.6.2 (metadata), 2.6.2.6 to 2.6.2.6.3 (parent locator). Every image in the
+tests of these rows is **derived** (hand-built from R1 to R6, R8, R11, R12), not taken from a real image; the only
+vectors taken from a published document remain the CRC-32C ones.
+
+### Region table (2.2.3 to 2.2.3.2)
+
+- Header `Reserved` "MUST be set to 0 and ignored": ignored. Entry offset and length are multiples of 1 MB, offset at
+  least 1 MB. Objects must not overlap each other, the log, or BAT blocks (the last belongs to `vhdx.bat.offsets`).
+- Crate choices (spec silent): a zero `Length` is refused; any non-zero `Required` word counts as required (only 1 is
+  defined); the first valid copy is used (D8), and `TableRead` reports whether the other copy was valid and whether the
+  two agree; a known region with `Required` = 0 is still accepted.
+
+### Metadata (2.6.1.1, 2.6.1.2, 2.6.2)
+
+- Table header Reserved and Reserved2, entry Reserved (29 bits) and Reserved2 MUST be 0: refused when not. 2.6.2 marks
+  all six known items IsRequired = True, IsUser = False; IsVirtualDisk True for Virtual Disk Size, Virtual Disk ID and
+  both sector sizes, False for File Parameters and Parent Locator. Entries past `EntryCount` and bytes outside items are
+  ignored ("free space may contain data that can be disregarded").
+- Crate choices: a known item must have exactly its R6 size (8, 8, 16, 4, 4); an entry matches a known item only when
+  `IsUser` is clear; physical sector size is checked as 512 or 4,096 with no relation to the logical size; the Parent
+  Locator is returned as raw bytes and is not demanded by `Metadata::read` (a non-differencing image has none).
+
+### BAT entries (2.5.1 to 2.5.1.2)
+
+- Partially present "MUST NOT be present" in fixed or dynamic images; it needs its sector bitmap block "already
+  allocated and valid". For not present and zero the offset field is reserved; for undefined and unmapped it may be
+  stale, zero or the old contents; for fully present it locates the contents. Sector bitmap entries: in fixed or dynamic
+  images present is invalid; in a differencing image present is required when a payload block of the chunk is partially
+  present. A non-zero FileOffsetMB must be unique across all BAT entries, after the header section, and not overlap
+  another structure.
+- Crate choices: offsets are checked, exposed and counted for uniqueness only for fully present, partially present and
+  bitmap-present entries; a present entry with offset 0 is refused; the converse rule (bitmap present only if needed)
+  is not checked. Open: whether undefined and unmapped offsets that point into valid space should count for uniqueness.
+  `Bat` reads one entry on demand and never loads the table; `Bat::validate_all` takes caller caps (defaults: D6).
+
+### Log (2.3.1 to 2.3.3)
+
+- First descriptor sector holds the 64-byte header and 126 descriptors, later sectors 128; the data sector's Data field
+  is bytes 8 to 4091 with the sequence number split high (offset 4) and low (offset 4092). `Tail` is the offset of the
+  first entry of the sequence ending at that entry; replay starts at the head entry's `Tail`. Replay needs the file to be
+  at least the head's FlushedFileOffset and extends it to at least its LastFileOffset.
+- Crate choices: an entry may wrap past the ring end, sector by sector (spec not explicit; unconfirmed against Windows);
+  the scan stops when the new tail is `<=` the old one (2.3.3 step 7 reads `<`; equality loops forever); the scan reads
+  at most 16 times the log length, then `Error::Limit`; bytes past EOF that no descriptor wrote read as zeros; the
+  overlay charges 4,096 per data descriptor and 32 per zero descriptor (default cap 64 MiB, `with_overlay_cap` lowers
+  it); the replayed file length is capped at 2^50; a descriptor end that overflows is invalid. `needed()` is a non-zero
+  LogGuid with a non-zero LogLength, so it cannot tell an empty initialised log from a populated one: a populated ring
+  with no valid sequence is `Corrupt`; whether that is right for a freshly created image needs a real image.
+- One mutation survives by design: the `total + len > size` guard in `find_active` looks unreachable and is kept as
+  defence in depth.
+
+### Parent locator (2.6.2.6 to 2.6.2.6.3)
+
+- The header is 20 bytes and entries 12; offsets are from the start of the item and must be greater than zero; key and
+  value lengths greater than zero; strings are UTF-16LE with no NUL; keys are case sensitive and unique; 2.6.2.6.1 says
+  an implementation "MUST validate that it understands that type". Path order is `relative_path`, `volume_path`,
+  `absolute_win32_path`. R10 re-read: the text still says `parent_linkage2` "can't be present"; it is built optional.
+  The text's step of updating stale paths after a chain open is a write and is skipped. Linkage text is lowercase with
+  braces in the text and upper case in its own example, so either hex case is accepted.
+- Crate choices: an odd string length, an unpaired surrogate or a NUL is `Invalid`; a locator present while HasParent is
+  clear is ignored; path content is not validated (the `\?\` and "volume_path MUST NOT contain other forms" rules are
+  not enforced, to stay lenient on real images); the count is checked against the item length before any Vec is sized;
+  `ChainGuard` returns `Corrupt` for a repeated identity and `Limit` over the cap (`DEFAULT_MAX_DEPTH` 64, a placeholder
+  for D6).

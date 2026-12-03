@@ -31,8 +31,9 @@ reading its licence and saying why; there is none today.
    2026-12-03 from `[MS-VHDX].pdf` inside `D:\reference\msos\zips\windows.zip` (`docs/sources.md`, "M0 recovery": the
    figure rows from `pdftotext -raw`, the equations and the layout pictures from the PDF's raster images). Anything
    still unconfirmed is marked unverified there, in particular the GUID byte order (R7).
-7. **The name is not cleared to publish.** `vhdkit` has not been checked on crates.io, PyPI or GitHub. `publish = false`
-   stays until `ROADMAP.md` D1 is decided.
+7. **The name was checked on 2026-12-03 and is free** (`ROADMAP.md`, D1): 404 on the crates.io, PyPI and npm
+   registries and no GitHub repository of that name. Publishing is a separate owner decision, so `publish = false`
+   stays until the owner decides to publish.
 2. **The legacy VHD specification is not in the corpus.** Write no `vhd.*` row's detail from memory; it is blocked on
    the document being supplied and read.
 3. **Read-only.** The reader never writes an image, never rewrites a header or a parent path, and replays the log only

@@ -70,8 +70,7 @@ following were **unread**, not "absent":
 
 ## Unverified
 
-- Whether crates named `vhdkit`, `vhdx`, `vhdwire` or `vhdxwire` exist on crates.io, PyPI or GitHub (not checked; nothing
-  may be fetched in this round).
+- Names: `vhdkit` was checked on 2026-12-03 and is free (ROADMAP.md D1). Trademarks were not checked.
 - Whether any Microsoft patent promise covers [MS-VHDX] (not checked).
 - The GUID byte order on disk (see "M0 recovery", item R7): the specification is silent; the crate assumes the [MS-DTYP]
   packet representation and no real image has confirmed it.

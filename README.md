@@ -7,7 +7,7 @@ choice of the current one, the BAT geometry equations and entry layout, and the 
 Not built: region table, metadata table, log replay, the virtual-disk reader, differencing and legacy VHD. `ROADMAP.md`
 holds the obligation matrix (each unbuilt row has an `#[ignore]` stub under `tests/`), `PLAN.md` the design,
 `docs/sources.md` what was read and what is still unverified.
-`publish = false`: the name is not cleared (`ROADMAP.md`, D1). The core does no I/O and is `no_std` with `alloc`:
+`publish = false`: the name `vhdkit` is free (`ROADMAP.md`, D1), but publishing is the owner's decision. The core does no I/O and is `no_std` with `alloc`:
 the caller supplies bytes through the `ByteSource` trait.
 
 ## Develop

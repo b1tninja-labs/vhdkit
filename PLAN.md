@@ -83,10 +83,8 @@ std only; `alloc` where possible so a `no_std` build stays open (the rdpkit prec
 crate (a table-driven function is a few lines and is the only checksum the format uses). No third-party VHDX or VHD
 crate is wrapped or copied from, matching the rdpkit rule that the specification is the source of truth.
 
-**Name:** `vhdkit` is the owner's preference ("vhdkit or similar"). **Not checked on crates.io, PyPI or GitHub:**
-nothing may be fetched in this round. Neighbours `vhdwire`, `vhdxwire` and `vhdx` are one keystroke or an existing
-crate name is likely; the owner must check. `PORTFOLIO.md` already records that `vhdwire` and `vhdxwire` are one
-keystroke apart. See D1.
+**Name:** `vhdkit` is the owner's choice, checked on 2026-12-03: free on crates.io, PyPI and npm, and no GitHub
+repository of that name (the existing crates `vhdx` and `vhd` are different names). See D1.
 
 ## Ladder
 

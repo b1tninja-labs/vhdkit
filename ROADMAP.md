@@ -74,12 +74,12 @@ A section number appears in an Anchor only after it was read; "unread" or "not f
 
 ## Owner decisions
 
-- **D1, the name.** Recommendation: **`vhdkit`**, the owner's stated preference, subject to a check this round could not
-  make. **Not checked on crates.io, PyPI or GitHub** (nothing may be fetched). `vhdwire`, `vhdxwire` and `vhdx` are
-  one keystroke from each other or an existing crate name is likely; `PORTFOLIO.md` already says `vhdwire` and `vhdxwire`
-  are one keystroke apart. The owner must check; run `projecthub shells names --index` as the rdpkit decision did.
-  `publish = false` until it is cleared (the manifest says so in a comment). If `vhdkit` has a live neighbour, `vhdimg`
-  is an alternative to check, not a recommendation.
+- **D1, the name. Decided 2026-12-03: `vhdkit`.** The owner asked for it and had the name checked: the public
+  registry endpoints for `vhdkit` returned 404 on crates.io, PyPI and npm, and a GitHub repository search for the name
+  found nothing. Neighbours: `vhdx` and `vhd` are existing crates (`vhd` is also on PyPI), `vdisk` is on both; `vhdwire`,
+  `vhdxwire`, `vhdxkit`, `vhdlib` and `vhdxlib` returned 404 as well. Not checked: trademarks, and search results beyond
+  the registries' own name lookups. `publish = false` stays (the manifest says so in a comment) until the owner decides
+  to publish.
 - **D2, legacy VHD in or out.** Recommendation: **VHDX first, VHD as a second milestone of the same crate** once the VHD
   specification is supplied and read. Reason: [MS-VHDX] 2.6.2.6 says a parent locator can name a VHD, many VM images
   on disk are still VHD, and the BAT-and-block model is shared enough that the extent planner is reusable. Blocked on

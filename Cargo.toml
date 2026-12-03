@@ -6,8 +6,8 @@ rust-version = "1.85"
 description = "Read-only, sans-I/O reader for VHDX virtual disk images, built from [MS-VHDX]."
 license = "Apache-2.0"
 readme = "README.md"
-# The name is NOT cleared to publish: it has not been checked on crates.io, PyPI or GitHub (ROADMAP.md, D1).
-# Remove this line only after the owner has checked `vhdkit` and its neighbours (`vhdx`, `vhdwire`, `vhdxwire`).
+# The name `vhdkit` was checked on 2026-12-03 and is free on crates.io, PyPI and npm (ROADMAP.md, D1).
+# Publishing is a separate owner decision: remove this line only when the owner decides to publish.
 publish = false
 
 [lints.rust]

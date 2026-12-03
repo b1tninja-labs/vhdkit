@@ -1,0 +1,23 @@
+[package]
+name = "vhdkit-allocprobe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Test-only probe for vhdkit: a counting global allocator that checks no input field sizes an allocation before it is checked (ROADMAP vhdx.hostile.alloc)."
+license = "Apache-2.0"
+# Never published: it exists to hold the one `unsafe` impl the vhdkit crate itself must not contain.
+publish = false
+
+[dev-dependencies]
+vhdkit = { path = ".." }
+
+[lints.rust]
+# `deny`, not `forbid`: forbid cannot be lifted for one file. The only `#![allow(unsafe_code)]` in
+# this crate is in src/counting_alloc.rs; `tests/unsafe_scope.rs` checks that this stays true.
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"

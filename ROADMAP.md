@@ -74,6 +74,25 @@ close `vhdx.guid`).
 
 Mutation evidence for `vhdx.cli` and `vhdx.inspect` (2026-12-02, one mutation at a time: apply, `cargo test`, `git checkout`, tree clean before the next). About 55 distinct single-line mutations of `vhdkit-cli/src/main.rs` and `src/inspect.rs` were run; each failed at least one named test, except one that is equivalent (the `OUTPUT` once-flag in `finish` is redundant, since the mutex is held through `process::exit`). Earlier checks were stacked and proved little. Before this pass five behaviours had no test that failed: the `Error::Source` mapping to `io` and exit 4, the share mode (the OS never refused a mutated mode), the deadline, the panic report, and the CLI text of `fixed` and `undetermined` with `--max-entries`; `log_pending` was checked only when the exit code happened to be 0. Tests were added for each (listed in the `vhdx.cli` row). The panic and deadline tests need a seam: `VHDKIT_CLI_TEST_FAULT` (`panic` or `stall`) and `VHDKIT_CLI_TEST_DEADLINE_MS`, compiled only under `cfg(debug_assertions)`, so a `--release` binary has neither and those two tests do not exist in a release test run. The `Error::Source` test uses `File::lock` (stable since Rust 1.89), so it builds on the current stable toolchain and not on the 1.85 MSRV. The share-mode and lock tests are Windows only. Not shown: the byte-order of the GUID text (`vhdx.guid`, D9) is only as good as the assumption; the test checks lowercase and the 8-4-4-4-12 form, not the order.
 
+Notes on `vhdx.hostile.alloc` (2026-12-03): a prototype of the counting-allocator proof exists and the row stays
+`[open]` on purpose. `vhdkit-allocprobe/` is a separate, non-published crate (path dependency on `..`, `publish = false`,
+its own lint table: `unsafe_code = "deny"` with a single `#![allow(unsafe_code)]` in `src/counting_alloc.rs`, a
+`GlobalAlloc` wrapper over `System` that records the largest single request and the peak live bytes). `tests/probe.rs`
+builds about 60 crafted images with the library's test builder (region and metadata counts at 0xFFFFFFFF, 2047, 2048
+and 65,535, lengths and offsets past the end or wrapping, locator entries sharing bytes, 64 TB geometry with tiny
+blocks, huge log extents, garbage logs) and runs each through `inspect`, `Image::open` with replay off and on, and
+`plan_read` / `read_at` / `validate_bat`, asserting a bound on the largest single allocation and on the peak live
+bytes; one `#[test]` so the process-wide counters belong to one case at a time. It was shown to fail under two
+mutations (the metadata item length caps removed: a 4 GiB allocation; the locator string-bytes cap removed: 3 GB
+peak). It also measured what the code does: the parent locator entry `Vec` is sized from the count after the count is
+checked against the item, so it can reach 4 x the item (3,145,680 bytes for 65,535 entries), which is why the stated
+bound is 5 MiB and not 1 MiB. The library's lint table and `tests/lint.rs` are untouched. **Owner decision needed:**
+whether a separate crate that contains `unsafe` (confined to one file and scanned by `tests/unsafe_scope.rs`) is an
+acceptable home for this evidence; until it is accepted the row is not marked `[ok]`, and the probe is not part of the
+root gates. Limits: replay with a valid log of huge descriptors is not in the table (the crafted logs are rejected
+before an overlay is built), the bounds are per run and not per field, and a 64 TB image is walked only through its
+first 4,096 extents.
+
 A section number appears in an Anchor only after it was read; "unread" or "not found" is said where it applies.
 
 ## Owner decisions

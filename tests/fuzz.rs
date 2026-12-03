@@ -70,6 +70,34 @@ const SMALL: Limits = Limits {
 /// Most extents followed in one plan.
 const MAX_EXTENTS: usize = 1 << 14;
 
+/// `VHDKIT_FUZZ_ITERS`: a multiplier on every iteration count (default 1).
+fn iters_multiplier() -> usize {
+    std::env::var("VHDKIT_FUZZ_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&m| m >= 1)
+        .unwrap_or(1)
+}
+
+/// `VHDKIT_FUZZ_SEED`: an offset mixed into every seed (default 0, which leaves the seed alone).
+fn seed_offset() -> u64 {
+    std::env::var("VHDKIT_FUZZ_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The seed to use for a base seed and an offset; offset 0 is the identity.
+fn offset_seed(base: u64, offset: u64) -> u64 {
+    base ^ offset.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17)
+}
+
+/// The extra mutation kinds run when the campaign is on (`VHDKIT_FUZZ_ITERS` or `VHDKIT_FUZZ_SEED`
+/// set) and in the fixed `fuzz_extended_*` tests; the default cases never use them.
+fn extended() -> bool {
+    iters_multiplier() > 1 || seed_offset() != 0
+}
+
 /// xorshift64*: tiny, fixed, no operating system randomness.
 struct Rng(u64);
 
@@ -140,6 +168,10 @@ struct Seed {
     entries: Vec<(usize, usize)>,
     log_off: Option<usize>,
     hot: Vec<(usize, usize)>,
+    bat: usize,
+    bitmap: usize,
+    metadata: usize,
+    locator: Option<usize>,
 }
 
 fn seed_of(name: &'static str, b: &ImageBuilder, has_locator: bool, log_off: Option<u64>) -> Seed {
@@ -244,6 +276,10 @@ fn seed_of(name: &'static str, b: &ImageBuilder, has_locator: bool, log_off: Opt
         entries,
         log_off,
         hot,
+        bat,
+        bitmap,
+        metadata: m,
+        locator: has_locator.then(|| item(5)),
     }
 }
 
@@ -367,6 +403,106 @@ fn boundary(rng: &mut Rng, width: usize, size: u64) -> u64 {
 
 /// Apply the mutations; the notes say what was done, for the failure message.
 fn mutate(rng: &mut Rng, seed: &Seed, notes: &mut Vec<String>) -> Vec<u8> {
+    mutate_with(rng, seed, notes, false)
+}
+
+fn rd64(img: &[u8], at: usize) -> Option<u64> {
+    img.get(at..at.checked_add(8)?)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+}
+
+/// The extra kinds: swapped copies, BAT entries into the header section or the log, bitmap entries
+/// at payload blocks, locator offsets into the locator, log descriptors past the file.
+fn mutate_extra(rng: &mut Rng, seed: &Seed, img: &mut Vec<u8>, notes: &mut Vec<String>) -> bool {
+    let size = img.len() as u64;
+    let swap = |img: &mut Vec<u8>, a: usize, b: usize, n: usize| {
+        if b + n <= img.len() {
+            for i in 0..n {
+                img.swap(a + i, b + i);
+            }
+        }
+    };
+    let mut reseal_now = false;
+    match rng.below(8) {
+        0 => {
+            notes.push("swap headers".into());
+            swap(img, 65536, 131072, 4096);
+        }
+        1 => {
+            notes.push("swap region tables".into());
+            swap(img, 196608, 262144, 65536);
+        }
+        2 => {
+            notes.push("swap one header with one region table".into());
+            swap(img, 65536 + 4096 * rng.below(2) * 16, 196608, 4096);
+        }
+        3 => {
+            let i = rng.below(13);
+            let i = if i == 12 { seed.bitmap } else { i };
+            let at = seed.bat + 8 * i;
+            let target = match rng.below(4) {
+                0 => 0,
+                1 => 1 + rng.below(3) as u64,
+                2 => seed.log_off.map_or(1, |l| (l >> 20) as u64),
+                _ => rng.below(2) as u64,
+            };
+            let state = [6u64, 7, 1, 2, 3, 0][rng.below(6)];
+            notes.push(format!("bat[{i}] state {state} -> mb {target}"));
+            put(img, at, 8, state | (target << 20));
+        }
+        4 => {
+            // The sector-bitmap entry (or a payload entry) pointing at a payload block.
+            let src = rd64(img, seed.bat + 8 * rng.below(4)).unwrap_or(0) & !0xFFFFF;
+            let dst = if rng.chance(1, 2) {
+                seed.bitmap
+            } else {
+                rng.below(12)
+            };
+            let state = [6u64, 7][rng.below(2)];
+            notes.push(format!("bat[{dst}] state {state} -> payload {src:#x}"));
+            put(img, seed.bat + 8 * dst, 8, state | src);
+        }
+        5 => {
+            let Some(l) = seed.locator else {
+                return false;
+            };
+            let e = l + 20 + 12 * rng.below(3);
+            let small = [0u64, 4, 16, 20, 32, 56, 60][rng.below(7)];
+            let k = rng.below(4);
+            notes.push(format!("locator entry @{e:#x} field {k} = {small}"));
+            match k {
+                0 => put(img, e, 4, small),
+                1 => put(img, e + 4, 4, small),
+                2 => put(img, e + 8, 2, 1 + small),
+                _ => put(img, e + 10, 2, 1 + small),
+            }
+        }
+        6 => {
+            let Some(l) = seed.log_off else {
+                return false;
+            };
+            let v = [size, size - 4096, size + 4096, 1 << 40, 0, 65536, !4095u64][rng.below(7)];
+            notes.push(format!("log descriptor file offset {v:#x}"));
+            put(img, l + 80, 8, v);
+            reseal_now = true;
+        }
+        _ => {
+            // A log entry whose sequence and CRC agree but whose count or length is not what fits.
+            let Some(l) = seed.log_off else {
+                return false;
+            };
+            let v = [0u64, 1, 2, 255, 1 << 20, 0xFFFF_FFFF][rng.below(6)];
+            let at = [(l + 24, 4), (l + 28, 4), (l + 12, 4), (l + 8, 4)][rng.below(4)];
+            notes.push(format!("log entry field @{:#x} = {v:#x}", at.0));
+            put(img, at.0, at.1, v);
+            reseal_now = true;
+        }
+    }
+    let _ = seed.metadata;
+    reseal_now
+}
+
+fn mutate_with(rng: &mut Rng, seed: &Seed, notes: &mut Vec<String>, ext: bool) -> Vec<u8> {
     let mut img = seed.img.clone();
     let size = img.len() as u64;
     let mut truncate = None;
@@ -411,7 +547,13 @@ fn mutate(rng: &mut Rng, seed: &Seed, notes: &mut Vec<String>) -> Vec<u8> {
             }
         }
     }
-    if rng.chance(7, 10) {
+    let mut force = false;
+    if ext {
+        for _ in 0..=rng.below(2) {
+            force |= mutate_extra(rng, seed, &mut img, notes);
+        }
+    }
+    if rng.chance(7, 10) || force {
         notes.push("reseal".into());
         reseal_all(&mut img, seed.log_off);
     }
@@ -530,7 +672,17 @@ fn guarded(test: &str, seed: u64, iter: usize, notes: &[String], body: impl FnOn
     );
 }
 
-fn run_single(seed: &Seed, rng_seed: u64, iterations: usize) {
+/// `VHDKIT_FUZZ_ONLY`: drive only this iteration (all are generated, so the stream is unchanged).
+fn only_iteration() -> Option<usize> {
+    std::env::var("VHDKIT_FUZZ_ONLY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+}
+
+fn run_single(seed: &Seed, base_seed: u64, iterations: usize, force_ext: bool) {
+    let rng_seed = offset_seed(base_seed, seed_offset());
+    let iterations = iterations * iters_multiplier();
+    let ext = force_ext || extended();
     let mut rng = Rng::new(rng_seed);
     let peak = Stats::default();
     // The pristine seed must be a good image: the fuzzer starts from something that opens.
@@ -544,7 +696,10 @@ fn run_single(seed: &Seed, rng_seed: u64, iterations: usize) {
     assert!(Image::open(src, &opts).is_ok(), "{} opens", seed.name);
     for iter in 0..iterations {
         let mut notes = Vec::new();
-        let img = mutate(&mut rng, seed, &mut notes);
+        let img = mutate_with(&mut rng, seed, &mut notes, ext);
+        if only_iteration().is_some_and(|o| o != iter) {
+            continue;
+        }
         guarded(seed.name, rng_seed, iter, &notes, || {
             drive(&img, iter, &peak);
         });
@@ -561,22 +716,32 @@ const ITERATIONS: usize = 1500;
 
 #[test]
 fn fuzz_fixed_like_image() {
-    run_single(&fixed_like(), 0x9E37_79B9_7F4A_7C15, ITERATIONS);
+    run_single(&fixed_like(), 0x9E37_79B9_7F4A_7C15, ITERATIONS, false);
 }
 
 #[test]
 fn fuzz_dynamic_image() {
-    run_single(&dynamic(), 0xD1B5_4A32_D192_ED03, ITERATIONS);
+    run_single(&dynamic(), 0xD1B5_4A32_D192_ED03, ITERATIONS, false);
 }
 
 #[test]
 fn fuzz_differencing_image_alone() {
-    run_single(&differencing(), 0xA24B_AED4_963E_E407, ITERATIONS);
+    run_single(&differencing(), 0xA24B_AED4_963E_E407, ITERATIONS, false);
 }
 
 #[test]
 fn fuzz_image_with_a_log() {
-    run_single(&logged(), 0x8CB9_2BA7_2F3D_8DD7, ITERATIONS * 2);
+    run_single(&logged(), 0x8CB9_2BA7_2F3D_8DD7, ITERATIONS * 2, false);
+}
+
+const EXT_ITERATIONS: usize = 250;
+
+#[test]
+fn fuzz_extended_kinds_on_every_seed() {
+    run_single(&fixed_like(), 0x1111_2222_3333_4445, EXT_ITERATIONS, true);
+    run_single(&dynamic(), 0x2222_3333_4444_5557, EXT_ITERATIONS, true);
+    run_single(&differencing(), 0x3333_4444_5555_6669, EXT_ITERATIONS, true);
+    run_single(&logged(), 0x4444_5555_6666_777B, EXT_ITERATIONS, true);
 }
 
 /// Open a chain: the mutated child with the same file, a pristine parent or a mutated parent.
@@ -632,20 +797,24 @@ fn fuzz_chain_with_the_same_a_pristine_or_a_mutated_parent() {
         image.read_at(0, &mut buf).unwrap();
         assert_eq!(buf, [0x55; 4]);
     }
-    let rng_seed = 0xC2B2_AE3D_27D4_EB4F;
+    let rng_seed = offset_seed(0xC2B2_AE3D_27D4_EB4F, seed_offset());
     let mut rng = Rng::new(rng_seed);
     let peak = Stats::default();
-    let iterations = ITERATIONS;
+    let iterations = ITERATIONS * iters_multiplier();
+    let ext = extended();
     for iter in 0..iterations {
         let mut notes = Vec::new();
-        let c = mutate(&mut rng, &child, &mut notes);
+        let c = mutate_with(&mut rng, &child, &mut notes, ext);
         let mode = rng.below(4);
         let p = if mode == 2 {
             notes.push("parent mutated".into());
-            mutate(&mut rng, &parent, &mut notes)
+            mutate_with(&mut rng, &parent, &mut notes, ext)
         } else {
             Vec::new()
         };
+        if only_iteration().is_some_and(|o| o != iter) {
+            continue;
+        }
         guarded("chain", rng_seed, iter, &notes, || match mode {
             0 | 3 => drive_chain(&c, &parent.img, iter, &peak),
             1 => drive_chain(&c, &c, iter, &peak),
@@ -686,4 +855,19 @@ fn fuzz_generator_is_deterministic() {
     };
     assert_eq!(run(5), run(5));
     assert_ne!(run(5).1, run(6).1);
+    assert_eq!(offset_seed(0xABCD, 0), 0xABCD);
+    assert_ne!(offset_seed(0xABCD, 1), offset_seed(0xABCD, 2));
+    // Pin today's default stream: a digest of 200 cases, so the default cases cannot drift.
+    let mut rng = Rng::new(0x1234_5678_9ABC_DEF1);
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let (lg, df) = (logged(), differencing());
+    for _ in 0..200 {
+        for s in [&seed, &lg, &df] {
+            let mut notes = Vec::new();
+            for b in mutate(&mut rng, s, &mut notes) {
+                h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+    }
+    assert_eq!(h, 0xcab8_8a05_c8c5_7cea);
 }

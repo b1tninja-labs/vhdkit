@@ -8,45 +8,107 @@
 #[path = "../../tests/common/mod.rs"]
 mod common;
 
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use common::{ImageBuilder, MB, braced, locator};
 use vhdkit::Guid;
 
+#[derive(Clone)]
 struct Run {
     code: i32,
     stdout: String,
     stderr: String,
+    /// Wall-clock time of the child alone, without the wait for a permit.
+    elapsed: Duration,
 }
 
+/// A path in the per-process temp directory, unique per call (process id in the directory, a
+/// counter in the name), so tests and the threads inside a test never share a file.
 fn temp(name: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!("vhdkit-cli-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    dir.join(name)
+    dir.join(format!("{}-{name}", NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+
+/// How many child processes may run at once across every test in this binary.
+fn pool_size() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .min(8)
+}
+
+/// A counting permit, so concurrent tests and threads inside a test cannot start more than
+/// `pool_size()` children together.
+fn permit<T>(f: impl FnOnce() -> T) -> T {
+    static SLOTS: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+    let (used, wake) = SLOTS.get_or_init(|| (Mutex::new(0), Condvar::new()));
+    let mut n = used.lock().unwrap();
+    while *n >= pool_size() {
+        n = wake.wait(n).unwrap();
+    }
+    *n += 1;
+    drop(n);
+    let out = f();
+    *used.lock().unwrap() -= 1;
+    wake.notify_one();
+    out
+}
+
+/// Run `f` over every item on up to `pool_size()` threads. A panic in `f` (a failed assertion)
+/// fails the test when the scope ends.
+fn par_each<T: Send>(items: Vec<T>, f: impl Fn(T) + Sync) {
+    let queue = Mutex::new(items.into_iter());
+    std::thread::scope(|s| {
+        for _ in 0..pool_size() {
+            s.spawn(|| {
+                loop {
+                    let next = queue.lock().unwrap().next();
+                    match next {
+                        Some(item) => f(item),
+                        None => break,
+                    }
+                }
+            });
+        }
+    });
 }
 
 fn cli(args: &[&str]) -> Run {
-    let out = Command::new(env!("CARGO_BIN_EXE_vhdkit-cli"))
-        .args(args)
-        .output()
-        .unwrap();
-    Run {
-        code: out.status.code().unwrap(),
-        stdout: String::from_utf8(out.stdout).unwrap(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    }
+    permit(|| {
+        let started = Instant::now();
+        let out = Command::new(env!("CARGO_BIN_EXE_vhdkit-cli"))
+            .args(args)
+            .output()
+            .unwrap();
+        Run {
+            code: out.status.code().unwrap(),
+            stdout: String::from_utf8(out.stdout).unwrap(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            elapsed: started.elapsed(),
+        }
+    })
 }
 
 fn inspect_bytes(name: &str, img: &[u8], extra: &[&str]) -> Run {
     let path = temp(name);
     std::fs::write(&path, img).unwrap();
+    let r = inspect_path(&path, extra);
+    let _ = std::fs::remove_file(&path);
+    r
+}
+
+fn inspect_path(path: &std::path::Path, extra: &[&str]) -> Run {
     let mut args = vec!["inspect"];
     args.extend_from_slice(extra);
     args.push(path.to_str().unwrap());
-    let r = cli(&args);
-    let _ = std::fs::remove_file(&path);
-    r
+    cli(&args)
 }
 
 /// Exactly one line, a JSON object, with the shape of the exit code.
@@ -231,12 +293,9 @@ fn truncation_and_bitflip_sweep_keeps_the_contract() {
             ("parent_linkage", &braced(common::guid(1))),
         ]))
         .build();
-    let path = temp("sweep.vhdx");
-    let run = |img: &[u8]| {
-        std::fs::write(&path, img).unwrap();
-        let r = cli(&["inspect", path.to_str().unwrap()]);
-        check_contract(&r);
-    };
+    // Each case is one child over its own file; the cases run concurrently.
+    let run = |img: &[u8]| check_contract(&inspect_bytes("sweep.vhdx", img, &[]));
+    let mut cuts = Vec::new();
     for cut in [
         0,
         1,
@@ -257,9 +316,11 @@ fn truncation_and_bitflip_sweep_keeps_the_contract() {
         base.len() - 1,
     ] {
         if cut <= base.len() {
-            run(&base[..cut]);
+            cuts.push(cut);
         }
     }
+    par_each(cuts, |cut| run(&base[..cut]));
+    let mut flips = Vec::new();
     for (start, len) in [
         (0usize, 24usize),
         (65536, 96),
@@ -267,13 +328,13 @@ fn truncation_and_bitflip_sweep_keeps_the_contract() {
         (196608, 90),
         (262144, 90),
     ] {
-        for at in start..start + len {
-            let mut img = base.clone();
-            img[at] ^= 0xFF;
-            run(&img);
-        }
+        flips.extend(start..start + len);
     }
-    let _ = std::fs::remove_file(&path);
+    par_each(flips, |at| {
+        let mut img = base.clone();
+        img[at] ^= 0xFF;
+        run(&img);
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -332,32 +393,93 @@ fn bytes_read(r: &Run) -> Option<u64> {
         .and_then(|(_, n)| n.trim_end_matches(['}', '\n']).parse().ok())
 }
 
-/// Run `img` at three budgets, check the contract on each, and return the default-budget run.
+/// The size of the file type identifier, the first structure read (`src/header.rs`,
+/// `FILE_TYPE_SIZE`): an image shorter than this fails that read with `Truncated`.
+const FILE_TYPE_SIZE: usize = 520;
+
+type Key = (usize, u64, u64);
+
+/// Results already obtained for an identical image (length and two independent 64-bit hashes of
+/// the bytes). The child is deterministic over the bytes of the file, so a repeat cannot differ.
+fn seen() -> &'static Mutex<HashMap<Key, Run>> {
+    static SEEN: OnceLock<Mutex<HashMap<Key, Run>>> = OnceLock::new();
+    SEEN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn image_key(img: &[u8]) -> Key {
+    let mut a = DefaultHasher::new();
+    img.hash(&mut a);
+    let mut b = DefaultHasher::new();
+    0x5EED_u64.hash(&mut b);
+    img.hash(&mut b);
+    (img.len(), a.finish(), b.finish())
+}
+
+/// The contract for one run of `name` at `budget` (`None` is the default budget).
+fn check_hostile_run(name: &str, budget: Option<&str>, r: &Run) {
+    assert!(r.elapsed < Duration::from_secs(30), "{name}: slow");
+    check_contract(r);
+    let cap: u64 = budget.map_or(8 << 20, |b| b.parse().unwrap());
+    if let Some(n) = bytes_read(r) {
+        assert!(n <= cap, "{name}: read {n} over {cap}");
+    }
+    if budget == Some("1000") {
+        // Nothing sane fits in 1000 bytes: a limit, or an earlier invalid structure.
+        assert!(r.code == 2 || r.code == 3, "{name}: {}", r.stdout);
+    }
+}
+
+/// Run `img` at three budgets (concurrently, on one file), check the contract on each, and return
+/// the default-budget run.
+///
+/// Two runs are not repeated where they cannot differ. An image byte-identical to one already run
+/// returns that result. An image shorter than the file type identifier fails the very first read
+/// (520 bytes, charged before it is attempted, so within every budget of 1000 and up) with
+/// `Truncated`, exit 2, whatever the budget: its default run stands for all three, and the
+/// assertions of the other two budgets are checked on that same result. Every image that reaches
+/// the header, region table, metadata, BAT or locator runs at all three.
 fn hostile(name: &str, img: &[u8]) -> Run {
     if let Some(dir) = std::env::var_os("VHDKIT_CLI_KEEP_DIR") {
         std::fs::write(PathBuf::from(dir).join(name), img).unwrap();
     }
-    let mut last = None;
-    for budget in [Some("1000"), Some("100000"), None] {
-        let extra: Vec<&str> = budget.map_or(vec![], |b| vec!["--max-bytes", b]);
-        let started = std::time::Instant::now();
-        let r = inspect_bytes(name, img, &extra);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(30),
-            "{name}: slow"
-        );
-        check_contract(&r);
-        let cap: u64 = budget.map_or(8 << 20, |b| b.parse().unwrap());
-        if let Some(n) = bytes_read(&r) {
-            assert!(n <= cap, "{name}: read {n} over {cap}");
-        }
-        if budget == Some("1000") {
-            // Nothing sane fits in 1000 bytes: a limit, or an earlier invalid structure.
-            assert!(r.code == 2 || r.code == 3, "{name}: {}", r.stdout);
-        }
-        last = Some(r);
+    let key = image_key(img);
+    let cached = seen().lock().unwrap().get(&key).cloned();
+    if let Some(r) = cached {
+        return r;
     }
-    last.unwrap()
+    let path = temp(name);
+    std::fs::write(&path, img).unwrap();
+    let short = img.len() < FILE_TYPE_SIZE;
+    let budgets: &[Option<&str>] = if short {
+        &[None]
+    } else {
+        &[Some("1000"), Some("100000"), None]
+    };
+    let runs: Vec<Run> = std::thread::scope(|s| {
+        let handles: Vec<_> = budgets
+            .iter()
+            .map(|budget| {
+                let path = &path;
+                s.spawn(move || {
+                    let extra: Vec<&str> = budget.map_or(vec![], |b| vec!["--max-bytes", b]);
+                    inspect_path(path, &extra)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let _ = std::fs::remove_file(&path);
+    for (budget, r) in budgets.iter().zip(&runs) {
+        check_hostile_run(name, *budget, r);
+    }
+    if short {
+        // The one result stands for the 1000 and 100000 budgets too.
+        check_hostile_run(name, Some("1000"), &runs[0]);
+        check_hostile_run(name, Some("100000"), &runs[0]);
+    }
+    let last = runs.into_iter().last().unwrap();
+    seen().lock().unwrap().insert(key, last.clone());
+    last
 }
 
 fn base() -> ImageBuilder {
@@ -993,19 +1115,20 @@ fn cli_env(args: &[&str], env: &[(&str, &str)]) -> Run {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     while child.try_wait().unwrap().is_none() {
-        if started.elapsed() > std::time::Duration::from_secs(20) {
+        if started.elapsed() > Duration::from_secs(20) {
             child.kill().unwrap();
             panic!("the child outlived the watchdog");
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(20));
     }
     let out = child.wait_with_output().unwrap();
     Run {
         code: out.status.code().unwrap(),
         stdout: String::from_utf8(out.stdout).unwrap(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        elapsed: started.elapsed(),
     }
 }
 

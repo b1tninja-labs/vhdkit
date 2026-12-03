@@ -287,7 +287,35 @@ fn render_failure(f: &Failure) -> String {
     o
 }
 
+/// Test seam, compiled into debug builds only (never into `--release`): the process-boundary tests
+/// set `VHDKIT_CLI_TEST_FAULT` to `panic` or `stall` to reach the panic handler and the deadline,
+/// which no valid or hostile image can reach.
+#[cfg(debug_assertions)]
+fn test_fault() {
+    match std::env::var("VHDKIT_CLI_TEST_FAULT").as_deref() {
+        Ok("panic") => panic!("test fault"),
+        Ok("stall") => loop {
+            std::thread::sleep(Duration::from_secs(1));
+        },
+        _ => {}
+    }
+}
+
+/// The deadline: [`DEADLINE`], or in a debug build the milliseconds of `VHDKIT_CLI_TEST_DEADLINE_MS`.
+fn deadline() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("VHDKIT_CLI_TEST_DEADLINE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    DEADLINE
+}
+
 fn run(args: &[String]) -> Result<String, Failure> {
+    #[cfg(debug_assertions)]
+    test_fault();
     let args = parse_args(args)?;
     let source = FileSource::open(&args.path).map_err(|e| Failure {
         kind: "io",
@@ -319,7 +347,7 @@ fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|_| eprintln!("vhdkit-cli: internal error")));
     let args: Vec<String> = std::env::args().skip(1).collect();
     std::thread::spawn(|| {
-        std::thread::sleep(DEADLINE);
+        std::thread::sleep(deadline());
         let f = Failure {
             kind: "io",
             code: 4,

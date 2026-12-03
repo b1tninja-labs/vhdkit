@@ -50,3 +50,14 @@ jobs:
       # rust-toolchain.toml in each crate pins "stable" and would override the
       # installed default, so name the toolchain explicitly.
       - run: cargo +1.85 test
+  nostd:
+    name: no_std build (x86_64-unknown-none)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+      # A target with no operating system has no std, so this fails if the
+      # library ever names std or a dependency that needs it.
+      - run: cargo build --lib --target x86_64-unknown-none

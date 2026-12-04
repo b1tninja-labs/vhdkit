@@ -2,19 +2,136 @@
 
 Read-only, sans-I/O reader for VHDX virtual disk images, built from the published [MS-VHDX] specification.
 
-Status: early (milestone M1 in progress). Implemented: GUID, CRC-32C, the file type identifier, the two headers and the
-choice of the current one, the BAT geometry equations and entry layout, and the File Parameters item.
-Not built: region table, metadata table, log replay, the virtual-disk reader, differencing and legacy VHD. `ROADMAP.md`
-holds the obligation matrix (each unbuilt row has an `#[ignore]` stub under `tests/`), `PLAN.md` the design,
-`docs/sources.md` what was read and what is still unverified.
-`publish = false`: the name `vhdkit` is free (`ROADMAP.md`, D1), but publishing is the owner's decision. The core does no I/O and is `no_std` with `alloc`:
-the caller supplies bytes through the `ByteSource` trait.
+The crate owns no file, socket, clock or random source and contains no `unsafe` (the manifest forbids it). It is
+`no_std` with `alloc`. The caller supplies bytes through the `ByteSource` trait; the reader never writes an image, never
+rewrites a header or a parent path, and replays the log only in memory, on request.
+
+`publish = false`: the name `vhdkit` was found free on crates.io, PyPI and npm on 2026-12-03 (`ROADMAP.md`, D1), but
+publishing is the owner's decision and has not been made. There are no dependencies.
+
+## What is built
+
+`ROADMAP.md` is the obligation matrix and the authority; this is a summary of it. A row is `[ok]` only when the tests it
+names exist, passed, and were each shown to fail when the behaviour was broken once.
+
+Built (`[ok]`):
+
+- the file type identifier, the two headers and the choice of the current one, CRC-32C, version and log fields
+  (`vhdx.id`, `vhdx.crc`, `vhdx.hdr.*`);
+- the region table and the metadata table with their bounds, the known metadata items and their ranges
+  (`vhdx.region.*`, `vhdx.meta.*`);
+- the BAT: geometry equations, entry layout, offsets and payload states (`vhdx.bat.*`);
+- virtual reads as extents (`Zero`, `File`, `Parent`) and as bytes, for fixed, dynamic and differencing images; an
+  unallocated, undefined or unmapped block reads as zeros, by this crate's policy (`vhdx.read.*`, `vhdx.diff.*`);
+- the log: detection, entry and descriptor parsing, active-sequence search and an in-memory replay overlay
+  (`vhdx.log.*`);
+- the parent locator, the candidate paths in the order the specification gives, the linkage check and a parent chain
+  walked iteratively with a depth cap and a loop guard (`vhdx.parent.*`);
+- a bounded inspection of one image for a caller that walks the chain itself (`vhdx.inspect`), and the separate
+  `vhdkit-cli` front end over it (`vhdx.cli`, see `vhdkit-cli/README.md`).
+
+Closed on 2026-12-03: `vhdx.guid` (byte order confirmed on seven real images, `docs/sources.md`) and
+`vhdx.hostile.alloc` (counting-allocator proof in the separate `vhdkit-allocprobe` crate).
+
+Not done (`[open]`):
+
+- `vhdx.consumer`: no consumer (`winhive`, `authroots`) has read a hive through this crate from a real image.
+- `vhd.footer`, `vhd.dynamic`, `vhd.diff`: legacy VHD is not built and is blocked on the specification, which is not in
+  the corpus (owner decision D2).
+
+Open owner decisions (D2 to D9 in `ROADMAP.md`) include which region table copy wins when only one is valid (D8; the
+first valid copy is used) and the default caps (D6).
+
+## Caveat: every test image is derived
+
+The specification has no structure example (its section 3 is "None"). Every image in the tests, and in the examples
+below, is hand-built by the test builder in `tests/common/mod.rs` from layouts recovered from the specification
+(`docs/sources.md`, "M0 recovery"). Exception: on 2026-12-03 the structure bytes (first 1.5 MiB only) of seven real VHDX files written by WSL and Docker
+were read once, outside the test suite, to confirm the GUID byte order (`docs/sources.md`, "Real-image check"); no
+image is stored in the repository, so no test reads one.
+
+[MS-VHDX] does not state the byte order of its GUIDs (`docs/sources.md` R7, `ROADMAP.md` `vhdx.guid`). The crate holds a
+GUID as the 16 bytes in the file and prints it as `Data1-Data2-Data3-Data4`, with the first three fields little-endian,
+the packet representation of [MS-DTYP] 2.3.4.2. The two region GUIDs the reader compares against matched in all seven
+real files. No differencing, fixed or Hyper-V-written image was read.
+
+## Hostile-input stance
+
+An image is untrusted. No length, count or offset read from the file sizes an allocation or a loop before it has been
+checked against the file and a cap; arithmetic is checked, never wrapping; every table has a bound that the
+specification states or that is a named, lowerable limit (`OpenOptions`, `Limits`, `ReplayLimits`). A read of the
+virtual disk is a lazy plan of extents, so a 64 TB zero range is one extent, never a buffer. The log overlay, the parent
+chain depth and the file length have caps. Truncating a valid image at every structure boundary and flipping the bytes
+of its small structures never panics (`vhdx.hostile.truncate`), and the lint test greps `src/` for I/O, clocks and
+randomness. The sweep is not exhaustive over the BAT or the payload, and the allocation claim is measured by `vhdkit-allocprobe` (`vhdx.hostile.alloc`).
+
+## Using it
+
+The core does no I/O. Implement `ByteSource` for whatever holds the image (a slice, a memory map, positioned reads on a
+file), then open it. `&[u8]` already implements it. This sketch was compiled against the crate (a scratch program, not a
+doc test) and run on a derived image; it is not part of the crate's documentation.
+
+```text
+use vhdkit::disk::{Extent, Image, OpenOptions};
+use vhdkit::inspect::{Limits, inspect};
+use vhdkit::{ByteSource, Error};
+
+struct Mem(Vec<u8>);
+
+impl ByteSource for Mem {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    // Exact: fill `buf` or fail. Truncated past the end, Source if the bytes cannot be delivered.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        let end = offset.checked_add(buf.len() as u64).ok_or(Error::Truncated)?;
+        if end > self.len() {
+            return Err(Error::Truncated);
+        }
+        buf.copy_from_slice(&self.0[offset as usize..end as usize]);
+        Ok(())
+    }
+}
+
+fn demo(bytes: Vec<u8>) -> Result<(), Error> {
+    // A bounded look at one image: geometry, identities, parent locator. Never follows a parent.
+    let report = inspect(&Mem(bytes.clone()), Limits::default())?;
+    println!("{:?}, {} bytes, {} read", report.disk_type, report.virtual_size, report.bytes_read);
+
+    // Open for reads. A pending log is refused unless OpenOptions::with_log_replay(true).
+    let image = Image::open(Mem(bytes), &OpenOptions::new())?;
+
+    // Where do the first 4096 virtual bytes come from? A lazy iterator of extents that tile the range.
+    for extent in image.plan_read(0, 4096)? {
+        match extent? {
+            Extent::Zero { len } => println!("zeros {len}"),
+            Extent::File { offset, len } => println!("file {offset} {len}"),
+            Extent::Parent { len } => println!("parent {len}"),
+        }
+    }
+
+    // Or read bytes directly; Parent extents need a chain opened with Image::open_chain.
+    let mut buf = [0u8; 512];
+    image.read_at(0, &mut buf)?;
+    Ok(())
+}
+```
+
+Differencing images are opened with `Image::open_chain` and a caller-implemented `ParentOpener`, whose
+`open_parent(&mut self, candidates: &[Candidate<'_>]) -> Result<Option<S>, Error>` receives the candidate paths in
+specification order. The library never opens a path itself (`src/disk.rs`, `src/parent.rs`; `tests/parent.rs` shows it
+end to end).
+
+`Limits::default()` caps an inspection at 8 MiB read and 4096 BAT entries scanned. Both are fields of `Limits`.
 
 ## Develop
 
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
     cargo test
-    cargo doc --no-deps
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
-Minimum supported Rust version: 1.85 (see `docs/msrv.md`).
+Run these from this directory. Minimum supported Rust version: 1.85 (`docs/msrv.md`, mirrored in `clippy.toml`).
+`PLAN.md` is the design, `ROADMAP.md` the matrix and the owner decisions, `docs/sources.md` the specification spine and
+what is still unverified, `docs/layout.md` the module layout. The command-line front end is a separate crate in
+`vhdkit-cli/`, so this one keeps `unsafe` forbidden and no I/O.

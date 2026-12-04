@@ -7,7 +7,21 @@ permissions:
   contents: read
 jobs:
   check:
-    runs-on: ubuntu-latest
+    name: check (${{ matrix.os }}, ${{ matrix.crate }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    # The vhdkit-cli tests have only ever been run on Windows. The ubuntu CLI leg
+    # is unproven on Linux, so it may fail without failing the workflow; the first
+    # run tells us. Remove this line once that leg has gone green.
+    continue-on-error: ${{ matrix.os == 'ubuntu-latest' && matrix.crate == 'vhdkit-cli' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        crate: [., vhdkit-cli, vhdkit-allocprobe]
+    defaults:
+      run:
+        working-directory: ${{ matrix.crate }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -15,13 +29,42 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # The library's fuzz and hostile-input tests run here as part of the normal
+      # test run; expect them to take about 15-30 s.
       - run: cargo test
+      # The CLI's panic and deadline seams exist only in debug builds; the release binary is the one
+      # a caller ships, so run its tests too.
+      - run: cargo test --release
+        if: matrix.crate == 'vhdkit-cli'
       - run: cargo doc --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
   msrv:
+    name: msrv 1.85 (${{ matrix.crate }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [., vhdkit-cli]
+    defaults:
+      run:
+        working-directory: ${{ matrix.crate }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85
-      - run: cargo test
+      # rust-toolchain.toml in each crate pins "stable" and would override the
+      # installed default, so name the toolchain explicitly.
+      - run: cargo +1.85 test
+  nostd:
+    name: no_std build (x86_64-unknown-none)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+      # A target with no operating system has no std, so this fails if the
+      # library ever names std or a dependency that needs it.
+      - run: cargo build --lib --target x86_64-unknown-none

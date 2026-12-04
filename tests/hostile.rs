@@ -344,16 +344,25 @@ fn truncation_and_bitflip_sweep_never_panics() {
             1 << 20,
             (1 << 20) + 8,
             (1 << 20) + 8 * 4097,
-            2 << 20,
+            // BAT: the last payload entry and the end of the entries (4 payload entries and
+            // one sector bitmap entry for the 4 MB disk).
+            (1 << 20) + 8 * 4,
+            (1 << 20) + 8 * 5,
+            META,
             META + 32,
             META + 32 + 32 * 6,
             META + 65536,
             item(1),
             item(5),
             item(5) + 20,
+            // The first payload block starts where the metadata region ends and is 1 MB long.
             META + (1 << 20),
+            META + (2 << 20),
             base.len() - 1,
         ];
+        let mut boundaries = boundaries.to_vec();
+        boundaries.sort_unstable();
+        boundaries.dedup();
         for b in boundaries {
             for cut in [b.saturating_sub(1), b, b + 1] {
                 if cut <= base.len() {

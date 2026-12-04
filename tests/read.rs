@@ -245,3 +245,161 @@ fn log_is_refused_unless_replay_is_asked_and_never_written() {
     assert_eq!(rest[..], (4096..4104).map(pattern).collect::<Vec<_>>()[..]);
     assert_eq!(img, before, "the image bytes are untouched");
 }
+
+#[test]
+fn image_and_plan_debug_without_source_debug() {
+    struct Opaque<'a>(&'a [u8]);
+    impl vhdkit::ByteSource for Opaque<'_> {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+            self.0.read_at(offset, buf)
+        }
+    }
+    let img = ImageBuilder::new(4 * MB, BS as u32, 512).build();
+    let image = Image::open(Opaque(&img), &OpenOptions::new()).unwrap();
+    let text = format!("{image:?}");
+    assert!(
+        text.contains("has_parent: false") && text.contains("geometry"),
+        "{text}"
+    );
+    let plan = format!("{:?}", image.plan_read(0, 10).unwrap());
+    assert!(plan.starts_with("Plan"), "{plan}");
+}
+
+/// A source that counts the reads it serves and remembers the longest one.
+struct Counting<'a> {
+    bytes: &'a [u8],
+    reads: std::cell::Cell<u64>,
+    longest: std::cell::Cell<usize>,
+}
+
+impl<'a> Counting<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            reads: std::cell::Cell::new(0),
+            longest: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl vhdkit::ByteSource for Counting<'_> {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.reads.set(self.reads.get() + 1);
+        self.longest.set(self.longest.get().max(buf.len()));
+        self.bytes.read_at(offset, buf)
+    }
+}
+
+/// A full-range plan over a 1 TiB sparse disk (2^20 blocks, an 8 MB BAT) is one zero extent and
+/// reads the table in windows: O(blocks / window) source reads, not one per entry (2^20 before the
+/// window), and no single BAT read longer than the window.
+#[test]
+fn full_range_plan_reads_the_bat_in_windows() {
+    const SIZE: u64 = 1 << 40;
+    let img = ImageBuilder::new(SIZE, BS as u32, 512).build();
+    let src = Counting::new(&img);
+    let image = Image::open(&src, &OpenOptions::new()).unwrap();
+    let opened = src.reads.get();
+    let blocks = SIZE / BS as u64;
+    let plan: Vec<Extent> = image
+        .plan_read(0, SIZE)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(plan, [Extent::Zero { len: SIZE }]);
+    let reads = src.reads.get() - opened;
+    let windows = blocks * 8 / (64 * 1024);
+    assert!(
+        reads <= windows + 2,
+        "{reads} reads for {blocks} blocks (window count {windows})"
+    );
+}
+
+/// `read_at` into a small buffer over a huge disk touches the buffer's bytes and one BAT window
+/// only, and a refused read fills nothing.
+#[test]
+fn read_at_is_bounded_by_the_buffer() {
+    const SIZE: u64 = 1 << 40;
+    let mut b = ImageBuilder::new(SIZE, BS as u32, 512);
+    b.present_block(5, |i| (i % 251) as u8);
+    let img = b.build();
+    let src = Counting::new(&img);
+    let image = Image::open(&src, &OpenOptions::new()).unwrap();
+    let opened = src.reads.get();
+    src.longest.set(0);
+    let mut buf = [0xEEu8; 16];
+    image.read_at(5 * BS as u64 + 3, &mut buf).unwrap();
+    let want: Vec<u8> = (3u8..19).map(|i| i % 251).collect();
+    assert_eq!(&buf[..], &want[..]);
+    assert!(src.reads.get() - opened <= 2);
+    assert!(src.longest.get() as u64 <= 64 * 1024);
+    let mut tail = [0xEEu8; 4];
+    image.read_at(SIZE - 4, &mut tail).unwrap();
+    assert_eq!(tail, [0; 4]);
+    let mut over = [0xEEu8; 4];
+    assert!(image.read_at(SIZE - 3, &mut over).is_err());
+    assert_eq!(over, [0xEE; 4], "a refused read fills nothing");
+}
+
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+/// The windowed planner agrees with the per-entry path on random images: the reference plans each
+/// block with its own `plan_read` (a fresh window per block) and merges adjacent zero runs by
+/// hand; the whole-range plan must equal it, a plan from a random start must tile its range, and
+/// `read_at` over that range must return the same bytes as the matching slice of a full read.
+#[test]
+fn windowed_plans_match_the_per_entry_reference() {
+    let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+    for _ in 0..40 {
+        let blocks = 3 + rng.next() % 10;
+        let mut b = ImageBuilder::new(blocks * MB, BS as u32, 512);
+        for blk in 0..blocks {
+            match rng.next() % 5 {
+                0 => {}
+                1 => b.set_payload(blk, STATE_UNDEFINED, 0),
+                2 => b.set_payload(blk, STATE_ZERO, 0),
+                3 => b.set_payload(blk, STATE_UNMAPPED, 0),
+                _ => {
+                    b.present_block(blk, |i| (i as u64 + blk) as u8);
+                }
+            }
+        }
+        let img = b.build();
+        let image = open(&img);
+        let size = blocks * MB;
+        let mut reference: Vec<Extent> = Vec::new();
+        for blk in 0..blocks {
+            for e in extents(&image, blk * MB, MB) {
+                match (reference.last_mut(), e) {
+                    (Some(Extent::Zero { len }), Extent::Zero { len: more }) => *len += more,
+                    _ => reference.push(e),
+                }
+            }
+        }
+        assert_eq!(extents(&image, 0, size), reference);
+        let from = rng.next() % size;
+        let len = rng.next() % (size - from + 1);
+        let part = extents(&image, from, len);
+        assert_eq!(part.iter().map(Extent::len).sum::<u64>(), len);
+        let mut flat = vec![0u8; len as usize];
+        image.read_at(from, &mut flat).unwrap();
+        let mut whole = vec![0u8; size as usize];
+        image.read_at(0, &mut whole).unwrap();
+        assert_eq!(flat, whole[from as usize..(from + len) as usize]);
+    }
+}

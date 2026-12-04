@@ -55,3 +55,14 @@ fn checksum_field_is_zeroed_during_computation() {
     // The input is not modified.
     assert_eq!(&dirty[4..8], &[5, 6, 7, 8]);
 }
+
+#[test]
+fn crc32c_state_compares() {
+    let mut a = Crc32c::new();
+    let mut b = Crc32c::new();
+    assert_eq!(a, b);
+    a.update(b"x");
+    assert_ne!(a, b);
+    b.update(b"x");
+    assert_eq!(a, b);
+}

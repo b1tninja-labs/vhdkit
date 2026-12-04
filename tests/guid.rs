@@ -65,3 +65,35 @@ fn zero_guid_is_zero() {
     assert!(Guid::from_bytes([0; 16]).is_zero());
     assert!(!Guid::REGION_BAT.is_zero());
 }
+
+#[test]
+fn from_str_round_trips_and_matches_fields() {
+    let text = "2DC27766-F623-4200-9D64-115E9BFD4A08";
+    let g: Guid = text.parse().unwrap();
+    assert_eq!(g, Guid::REGION_BAT);
+    assert_eq!(g.to_string(), text);
+    assert_eq!(
+        format!("{{{}}}", text.to_lowercase()).parse::<Guid>(),
+        Ok(g)
+    );
+    assert_eq!(text.to_lowercase().parse::<Guid>(), Ok(g));
+    for bad in [
+        "",
+        "{2DC27766-F623-4200-9D64-115E9BFD4A08",
+        "2DC27766F6234200-9D64-115E9BFD4A08",
+        "2DC27766-F623-4200-9D64-115E9BFD4A0G",
+        "{{2DC27766-F623-4200-9D64-115E9BFD4A08}}",
+    ] {
+        assert!(bad.parse::<Guid>().is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn byte_conversions_and_order() {
+    let bytes: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let g = Guid::from(bytes);
+    assert_eq!(g, Guid::from_bytes(bytes));
+    assert_eq!(<[u8; 16]>::from(g), bytes);
+    assert!(Guid::ZERO < g);
+    assert!(g < Guid::from_bytes([0xFF; 16]));
+}

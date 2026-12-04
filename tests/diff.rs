@@ -158,12 +158,33 @@ fn mixed_block_splits_into_file_and_parent_extents() {
 }
 
 #[test]
+fn a_child_that_shares_its_parents_disk_and_data_write_ids_is_not_a_loop() {
+    // Found on files written by Windows (`New-VHD -Differencing`): the child carries the same
+    // Virtual Disk ID and header DataWriteGuid as its parent, and only the FileWriteGuid differs.
+    // The loop guard must not read that as a cycle.
+    let mut parent = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    parent.disk_id = common::guid(0x51);
+    parent.data_write = common::guid(0x52);
+    parent.file_write = common::guid(0x53);
+    let parent_img = parent.build();
+    let mut c = child(common::guid(0x52));
+    c.disk_id = common::guid(0x51);
+    c.data_write = common::guid(0x52);
+    c.file_write = common::guid(0x54);
+    let child_img = c.build();
+    let mut opener = PathOpener::new(vec![("parent.vhdx", parent_img.as_slice())]);
+    let image = Image::open_chain(child_img.as_slice(), &OpenOptions::new(), &mut opener).unwrap();
+    assert!(image.parent().is_some());
+}
+
+#[test]
 fn sector_size_mismatch_rejected() {
     // The parent has 4096-byte sectors, the child 512 (2.6.2.4: a differencing disk and its parent
     // must agree on the logical sector size).
     let mut parent = ImageBuilder::new(4 * MB, 1 << 20, 4096);
     parent.data_write = common::guid(0x20);
     parent.disk_id = common::guid(0x21);
+    parent.file_write = parent.disk_id;
     let parent_img = parent.build();
     let child_img = child(common::guid(0x20)).build();
     let mut opener = PathOpener::new(vec![("parent.vhdx", parent_img.as_slice())]);
@@ -176,6 +197,7 @@ fn sector_size_mismatch_rejected() {
     let mut parent = ImageBuilder::new(4 * MB, 1 << 20, 512);
     parent.data_write = common::guid(0x20);
     parent.disk_id = common::guid(0x21);
+    parent.file_write = parent.disk_id;
     let parent_img = parent.build();
     let mut opener = PathOpener::new(vec![("parent.vhdx", parent_img.as_slice())]);
     assert!(Image::open_chain(child_img.as_slice(), &OpenOptions::new(), &mut opener).is_ok());
@@ -187,6 +209,7 @@ fn chain_reads_serve_parent_extents_from_the_parent() {
     let mut parent = ImageBuilder::new(4 * MB, 1 << 20, 512);
     parent.data_write = common::guid(0x20);
     parent.disk_id = common::guid(0x21);
+    parent.file_write = parent.disk_id;
     parent.present_block(0, |i| (i % 13) as u8 + 1);
     parent.present_block(1, |i| (i % 17) as u8 + 1);
     let parent_img = parent.build();
@@ -233,4 +256,160 @@ fn whole_table_scan_accepts_the_padded_last_chunk() {
     b.set_bitmap(0, &[0xFF]);
     let img = b.build();
     open(&img).validate_bat(1 << 20, 1 << 10).unwrap();
+}
+
+/// A 4 MB image whose log overwrites the first sector of block 0 and that must be replayed to open.
+fn logged(mut b: ImageBuilder) -> Vec<u8> {
+    let m0 = b.present_block(0, |_| 1);
+    let entry = common::log_entry_overwrite(common::guid(0x1C), 1, m0 * MB, &[7u8; 4096]);
+    b.set_log(&entry);
+    b.build()
+}
+
+#[test]
+fn chain_overlay_budget_is_summed_over_the_chain() {
+    let mut parent = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    parent.data_write = common::guid(0x20);
+    parent.disk_id = common::guid(0x21);
+    parent.file_write = parent.disk_id;
+    let parent_img = logged(parent);
+    let child_img = logged(child(common::guid(0x20)));
+    let one = 4096 + vhdkit::log::WRITE_OVERHEAD;
+    let replay = OpenOptions::new().with_log_replay(true);
+    let open = |o: &OpenOptions| {
+        let mut opener = PathOpener::new(vec![("parent.vhdx", parent_img.as_slice())]);
+        Image::open_chain(child_img.as_slice(), o, &mut opener).err()
+    };
+    // No chain budget: each file is held to the per-file cap only (the default, unchanged).
+    assert_eq!(open(&replay), None);
+    // A budget of both files' charges is enough; one byte less fails on the parent.
+    assert_eq!(open(&replay.with_chain_overlay_budget(2 * one)), None);
+    assert_eq!(
+        open(&replay.with_chain_overlay_budget(2 * one - 1)),
+        Some(Error::Limit("log overlay"))
+    );
+}
+
+/// A 2 MB parent holding a pattern in both blocks and a 4 MB child with no blocks of its own.
+fn short_parent_chain() -> (Vec<u8>, Vec<u8>) {
+    let mut parent = ImageBuilder::new(2 * MB, 1 << 20, 512);
+    parent.data_write = common::guid(0x30);
+    parent.disk_id = common::guid(0x31);
+    parent.file_write = parent.disk_id;
+    parent.present_block(0, |i| (i % 13) as u8 + 1);
+    parent.present_block(1, |i| (i % 17) as u8 + 1);
+    (parent.build(), child(common::guid(0x30)).build())
+}
+
+#[test]
+fn child_larger_than_parent_reads_zeros_past_the_parent() {
+    let (parent_img, child_img) = short_parent_chain();
+    let mut opener = PathOpener::new(vec![("parent.vhdx", parent_img.as_slice())]);
+    let image = Image::open_chain(child_img.as_slice(), &OpenOptions::new(), &mut opener).unwrap();
+    // Entirely past the parent's end.
+    let mut buf = [0xFFu8; 16];
+    image.read_at(3 * MB, &mut buf).unwrap();
+    assert_eq!(buf, [0u8; 16]);
+    // Straddling 2 MB: the parent's last bytes, then zeros.
+    let mut buf = [0xFFu8; 16];
+    image.read_at(2 * MB - 8, &mut buf).unwrap();
+    for (i, &x) in buf[..8].iter().enumerate() {
+        let o = (1 << 20) - 8 + i;
+        assert_eq!(x, (o % 17) as u8 + 1, "byte {i}");
+    }
+    assert_eq!(&buf[8..], &[0u8; 8]);
+    // The whole disk reads.
+    let mut all = vec![0xFFu8; 4 << 20];
+    image.read_at(0, &mut all).unwrap();
+    assert!(all[2 << 20..].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn plan_splits_a_parent_extent_at_the_parents_end() {
+    let (parent_img, child_img) = short_parent_chain();
+    let mut opener = PathOpener::new(vec![("parent.vhdx", parent_img.as_slice())]);
+    let image = Image::open_chain(child_img.as_slice(), &OpenOptions::new(), &mut opener).unwrap();
+    assert_eq!(
+        plan(&image, 2 * MB - 8, 16),
+        [Extent::Parent { len: 8 }, Extent::Zero { len: 8 }]
+    );
+    assert_eq!(plan(&image, 3 * MB, 100), [Extent::Zero { len: 100 }]);
+    assert_eq!(
+        plan(&image, 0, 4 * MB),
+        [Extent::Parent { len: 2 * MB }, Extent::Zero { len: 2 * MB }]
+    );
+}
+
+/// A source that counts the bytes requested through it, for the whole chain.
+struct Counted<'a> {
+    bytes: &'a [u8],
+    total: &'a std::cell::Cell<u64>,
+}
+
+impl vhdkit::ByteSource for Counted<'_> {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.total.set(self.total.get() + buf.len() as u64);
+        self.bytes.read_at(offset, buf)
+    }
+}
+
+struct CountedOpener<'a> {
+    parent: &'a [u8],
+    total: &'a std::cell::Cell<u64>,
+}
+
+impl<'a> vhdkit::disk::ParentOpener<Counted<'a>> for CountedOpener<'a> {
+    fn open_parent(
+        &mut self,
+        _: &[vhdkit::parent::Candidate<'_>],
+    ) -> Result<Option<Counted<'a>>, Error> {
+        Ok(Some(Counted {
+            bytes: self.parent,
+            total: self.total,
+        }))
+    }
+}
+
+#[test]
+fn a_read_over_many_parent_extents_does_not_reread_the_bat_window_per_extent() {
+    // Found by the Windows-layout fuzzer: a 1 MiB read over a partially present block whose sector
+    // bitmap alternates is about 2048 extents, half of them `Parent`. Each parent read planned
+    // itself with a fresh 64 KiB BAT window, so one read requested about 68 MB of a 1 MiB range.
+    let mut parent = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    parent.data_write = common::guid(7);
+    parent.disk_id = common::guid(0x71);
+    parent.file_write = parent.disk_id;
+    let parent_img = parent.build();
+    let mut c = child(common::guid(7));
+    let m = c.present_block(0, |i| (i % 251) as u8);
+    c.set_payload(0, STATE_PARTIALLY_PRESENT, m);
+    c.set_bitmap(0, &vec![0xAAu8; 1 << 20]);
+    let child_img = c.build();
+
+    let total = std::cell::Cell::new(0);
+    let mut opener = CountedOpener {
+        parent: &parent_img,
+        total: &total,
+    };
+    let source = Counted {
+        bytes: &child_img,
+        total: &total,
+    };
+    let image = Image::open_chain(source, &OpenOptions::new(), &mut opener).unwrap();
+    let before = total.get();
+    let mut buf = vec![0u8; 1 << 20];
+    image.read_at(0, &mut buf).unwrap();
+    let cost = total.get() - before;
+    // The data is 1 MiB; each extent may cost a bitmap read (64 bytes) and a few BAT entries.
+    assert!(cost < 4 * (1 << 20), "a 1 MiB read requested {cost} bytes");
+    // Bit 0 of 0xAA is clear (sector 0 comes from the all-zero parent), bit 1 is set (sector 1 from
+    // this file's block).
+    assert!(buf[..512].iter().all(|&x| x == 0));
+    for (i, &x) in buf[512..1024].iter().enumerate() {
+        assert_eq!(x, ((512 + i) % 251) as u8, "byte {i}");
+    }
+    assert!(buf[1024..1536].iter().all(|&x| x == 0));
 }

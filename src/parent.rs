@@ -91,6 +91,10 @@ impl ParentLocator {
             return Err(Error::Invalid("parent locator entry table"));
         }
         let mut entries: Vec<Entry> = Vec::with_capacity(count);
+        // Entries may point at the same bytes, so a small item could decode into gigabytes of
+        // strings. Strings that do not overlap total at most the item, so the sum of the lengths is
+        // capped at the item length: an honest locator never reaches it, a hostile one gets a limit.
+        let mut string_bytes = 0usize;
         for i in 0..count {
             let at = HEADER_SIZE + i * ENTRY_SIZE;
             let e = &item[at..at + ENTRY_SIZE];
@@ -98,12 +102,19 @@ impl ParentLocator {
             let value_offset = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
             let key_length = u16::from_le_bytes([e[8], e[9]]);
             let value_length = u16::from_le_bytes([e[10], e[11]]);
+            string_bytes += usize::from(key_length) + usize::from(value_length);
+            if string_bytes > item.len() {
+                return Err(Error::Limit("parent locator string bytes"));
+            }
             let key = string_at(item, key_offset, key_length)?;
             let value = string_at(item, value_offset, value_length)?;
-            if entries.iter().any(|p| p.key == key) {
-                return Err(Error::Invalid("duplicate parent locator key"));
-            }
             entries.push(Entry { key, value });
+        }
+        // Sort and compare neighbours: a pairwise check over a 16-bit count is quadratic.
+        let mut keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+        keys.sort_unstable();
+        if keys.windows(2).any(|w| w[0] == w[1]) {
+            return Err(Error::Invalid("duplicate parent locator key"));
         }
         Ok(Self { entries })
     }
@@ -172,11 +183,14 @@ impl ParentLocator {
 /// Which path entry a [`Candidate`] came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathKind {
-    /// `relative_path`: relative to the child file, `\` separated.
+    /// `relative_path`: relative to the directory of the child file (2.6.2.6.3), `\` separated, as
+    /// `.\parent.vhdx`. It may hold `..`; a caller must confine it.
     Relative,
-    /// `volume_path`: absolute, naming the volume by GUID.
+    /// `volume_path`: absolute, `\\?\Volume{guid}\...` with no drive letter, so it only resolves on
+    /// the volume set of the machine that wrote it.
     Volume,
-    /// `absolute_win32_path`: absolute extended-length path.
+    /// `absolute_win32_path`: an absolute path. The specification says it begins with `\\?\`, but
+    /// files written by Windows hold a plain `D:\...` path; this crate does not check the prefix.
     AbsoluteWin32,
 }
 
@@ -224,7 +238,10 @@ impl VhdxParent {
     ///
     /// [`Error::Invalid`] when it matches neither.
     pub fn check_linkage(&self, parent_data_write_guid: Guid) -> Result<(), Error> {
-        if parent_data_write_guid == self.linkage || Some(parent_data_write_guid) == self.linkage2 {
+        // An all-zero `parent_linkage2` is what Windows writes when there is no second value; it
+        // names no parent, so it matches nothing (else a parent with a zero DataWriteGuid would pass).
+        let second = self.linkage2.filter(|g| !g.is_zero());
+        if parent_data_write_guid == self.linkage || Some(parent_data_write_guid) == second {
             Ok(())
         } else {
             Err(Error::Invalid(
@@ -237,7 +254,7 @@ impl VhdxParent {
 /// Guards a walk up the parent chain: a repeated identity or a chain deeper than the cap is an error,
 /// so a loop or a hostile chain cannot hang the caller. The caller chooses the identity it feeds
 /// in (the identity of each file it opens, for instance its `DataWriteGuid`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainGuard {
     max_depth: usize,
     seen: Vec<Guid>,
@@ -317,40 +334,8 @@ fn string_at(item: &[u8], offset: u32, len: u16) -> Result<String, Error> {
 /// the text says lowercase, and its own example is upper case.
 fn parse_braced_guid(text: &str) -> Result<Guid, Error> {
     const BAD: Error = Error::Invalid("parent linkage GUID text");
-    let b = text.as_bytes();
-    if b.len() != 38 || b[0] != b'{' || b[37] != b'}' {
-        return Err(BAD);
+    match text.as_bytes() {
+        [b'{', inner @ .., b'}'] => crate::guid::parse_hyphenated(inner).map_err(|_| BAD),
+        _ => Err(BAD),
     }
-    let mut nibbles = [0u8; 32];
-    let mut n = 0;
-    for (i, &c) in b[1..37].iter().enumerate() {
-        if matches!(i, 8 | 13 | 18 | 23) {
-            if c != b'-' {
-                return Err(BAD);
-            }
-            continue;
-        }
-        nibbles[n] = match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            b'A'..=b'F' => c - b'A' + 10,
-            _ => return Err(BAD),
-        };
-        n += 1;
-    }
-    let byte = |k: usize| (nibbles[2 * k] << 4) | nibbles[2 * k + 1];
-    let data1 = u32::from_be_bytes([byte(0), byte(1), byte(2), byte(3)]);
-    let data2 = u16::from_be_bytes([byte(4), byte(5)]);
-    let data3 = u16::from_be_bytes([byte(6), byte(7)]);
-    let data4 = [
-        byte(8),
-        byte(9),
-        byte(10),
-        byte(11),
-        byte(12),
-        byte(13),
-        byte(14),
-        byte(15),
-    ];
-    Ok(Guid::from_fields(data1, data2, data3, data4))
 }

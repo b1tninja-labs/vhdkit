@@ -513,11 +513,28 @@ fn validate_all_is_bounded_before_it_allocates() {
     );
 }
 
-/// A dynamic table of 4 entries has no entry for the bitmap block (index 2048): the read is refused,
-/// not made past the table.
+/// A dynamic table of 4 entries has no entry for the bitmap block (index 2048): the last payload
+/// entry ends the required table (2.5), so the read is refused with a message that says why, and
+/// not made past the table. 2.5.1.2 makes every bitmap entry of a fixed or dynamic image
+/// `SB_BLOCK_NOT_PRESENT`, so nothing is lost; `bitmap_entry` is meaningful for differencing images.
 #[test]
 fn entry_past_the_table_is_refused() {
     let img = Img::new();
+    let msg = "sector bitmap entry past the last payload entry of a fixed or dynamic image";
     let b = bat(&img, false);
-    assert_eq!(b.bitmap_entry(&img, 0), Err(Error::Invalid("BAT index")));
+    assert_eq!(geometry().bitmap_entry_index(0), Some(2048));
+    assert_eq!(b.total_entries(), 4);
+    assert_eq!(b.bitmap_entry(&img, 0), Err(Error::Invalid(msg)));
+    // A chunk past the last is still the plain index error.
+    assert_eq!(
+        b.bitmap_entry(&img, 1),
+        Err(Error::Invalid("sector bitmap block index"))
+    );
+    // A differencing image does need that entry, and reads it.
+    let b = bat(&img, true);
+    assert_eq!(b.total_entries(), 2049);
+    assert_eq!(
+        b.bitmap_entry(&img, 0).map(|e| e.state),
+        Ok(SectorBitmapState::NotPresent)
+    );
 }

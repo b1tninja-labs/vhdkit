@@ -3,13 +3,19 @@
 //! [MS-VHDX] calls these fields "a GUID in binary form" (2.2.3.2) and never states a byte order. This
 //! crate stores the 16 bytes exactly as they sit in the file and converts to and from the textual form
 //! with the packet representation of [MS-DTYP] 2.3.4.2: `Data1`, `Data2` and `Data3` little-endian,
-//! the eight `Data4` bytes in order. That choice is **unverified against a real image** (see
-//! `docs/sources.md`); the raw bytes are always available through [`Guid::as_bytes`].
+//! the eight `Data4` bytes in order. That choice was confirmed against seven real images on
+//! 2026-12-03 (`docs/sources.md`, "Real-image check"); the raw bytes are always available through [`Guid::as_bytes`].
 
 use core::fmt;
+use core::str::FromStr;
+
+use crate::Error;
 
 /// A GUID, held as the 16 bytes found in the file.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+///
+/// The ordering is the lexicographic order of those stored bytes, not of the textual form; it exists
+/// so a GUID can key a sorted collection.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Guid([u8; 16]);
 
 impl Guid {
@@ -139,4 +145,79 @@ impl fmt::Debug for Guid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Guid({self})")
     }
+}
+
+impl From<[u8; 16]> for Guid {
+    /// The same as [`Guid::from_bytes`]: the 16 bytes as found in the file.
+    fn from(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<Guid> for [u8; 16] {
+    /// The same as [`Guid::as_bytes`], by value.
+    fn from(guid: Guid) -> Self {
+        guid.0
+    }
+}
+
+impl FromStr for Guid {
+    type Err = Error;
+
+    /// Parse the canonical `8-4-4-4-12` hexadecimal text, in either hex case, with or without one
+    /// pair of surrounding braces. The inverse of [`Display`](fmt::Display), using the same
+    /// field-to-byte mapping as [`Guid::from_fields`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for any other text.
+    fn from_str(text: &str) -> Result<Self, Error> {
+        let b = text.as_bytes();
+        let inner = match b {
+            [b'{', inner @ .., b'}'] => inner,
+            _ => b,
+        };
+        parse_hyphenated(inner)
+    }
+}
+
+/// Parse exactly 36 bytes of `8-4-4-4-12` hexadecimal text, either case, no braces. Shared by
+/// [`FromStr`] and the parent locator's braced linkage text.
+pub(crate) fn parse_hyphenated(b: &[u8]) -> Result<Guid, Error> {
+    const BAD: Error = Error::Invalid("GUID text");
+    if b.len() != 36 {
+        return Err(BAD);
+    }
+    let mut nibbles = [0u8; 32];
+    let mut n = 0;
+    for (i, &c) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if c != b'-' {
+                return Err(BAD);
+            }
+            continue;
+        }
+        nibbles[n] = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => return Err(BAD),
+        };
+        n += 1;
+    }
+    let byte = |k: usize| (nibbles[2 * k] << 4) | nibbles[2 * k + 1];
+    let data1 = u32::from_be_bytes([byte(0), byte(1), byte(2), byte(3)]);
+    let data2 = u16::from_be_bytes([byte(4), byte(5)]);
+    let data3 = u16::from_be_bytes([byte(6), byte(7)]);
+    let data4 = [
+        byte(8),
+        byte(9),
+        byte(10),
+        byte(11),
+        byte(12),
+        byte(13),
+        byte(14),
+        byte(15),
+    ];
+    Ok(Guid::from_fields(data1, data2, data3, data4))
 }

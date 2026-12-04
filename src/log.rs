@@ -27,6 +27,7 @@
 //! * Bytes of the extended file that no descriptor wrote read as zeros.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::crc32c::Crc32c;
@@ -72,10 +73,16 @@ pub const DEFAULT_MAX_FILE_LEN: u64 = 1 << 50;
 /// [`Error::Limit`].
 pub const SCAN_BUDGET_FACTOR: u64 = 16;
 
-/// What an [`Overlay`] is charged for a zero descriptor (it is held as a range, not as bytes).
+/// What an [`Overlay`] is charged for the bookkeeping of every write, whatever its kind: its slot in
+/// the write list plus the visible-segment index entries (a write adds at most two net segments, each
+/// a 32-byte key and value plus tree node overhead). An estimate, rounded up.
+pub const WRITE_OVERHEAD: u64 = 128;
+
+/// What an [`Overlay`] is charged for a zero descriptor, before the overhead (it is held as a range,
+/// not as bytes).
 const ZERO_OP_COST: u64 = DESCRIPTOR_SIZE as u64;
 
-/// What an [`Overlay`] is charged for a data descriptor: its 4 KB sector.
+/// What an [`Overlay`] is charged for a data descriptor, before the overhead: its 4 KB sector.
 const DATA_OP_COST: u64 = SECTOR_SIZE as u64;
 
 const SECTOR: u64 = SECTOR_SIZE as u64;
@@ -111,11 +118,19 @@ impl ReplayLimits {
         Self::default()
     }
 
-    /// Cap the overlay's memory: 4,096 bytes per data descriptor and 32 per zero descriptor.
+    /// Cap the overlay's memory: 4,096 bytes per data descriptor and 32 per zero descriptor, plus
+    /// [`WRITE_OVERHEAD`] bytes per descriptor of either kind for the write list and the
+    /// visible-segment index, so the cap bounds the memory actually held and not just the payload.
     #[must_use]
     pub const fn with_overlay_cap(mut self, bytes: u64) -> Self {
         self.overlay_cap = bytes;
         self
+    }
+
+    /// The overlay cap in bytes.
+    #[must_use]
+    pub const fn overlay_cap(&self) -> u64 {
+        self.overlay_cap
     }
 
     /// Cap the length the replayed file may be extended to.
@@ -316,11 +331,24 @@ impl Op {
     }
 }
 
+/// A stretch of one replayed write that no later write covers.
+#[derive(Clone, Copy, Debug)]
+struct Segment {
+    len: u64,
+    /// Index into `Overlay::ops`.
+    op: usize,
+    /// How far into the write the stretch starts.
+    skip: u64,
+}
+
 /// The result of replaying the active sequence: writes held in memory, in replay order, and the
 /// length the file is extended to. The image itself is never changed.
 #[derive(Clone, Debug)]
 pub struct Overlay {
     ops: Vec<Op>,
+    /// The visible part of the writes: disjoint segments by start offset, later writes having cut
+    /// earlier ones, so a read looks at the segments it touches and not at every write.
+    segments: BTreeMap<u64, Segment>,
     virtual_len: u64,
     entries: u64,
     head_sequence_number: u64,
@@ -345,6 +373,12 @@ impl Overlay {
     #[must_use]
     pub fn write_count(&self) -> usize {
         self.ops.len()
+    }
+
+    /// The memory charged against the overlay cap so far (payload plus [`WRITE_OVERHEAD`] per write).
+    #[must_use]
+    pub const fn charged(&self) -> u64 {
+        self.charged
     }
 
     /// The sequence number of the head entry of the active sequence.
@@ -394,19 +428,26 @@ impl<S: ByteSource + ?Sized> ByteSource for Replayed<'_, S> {
             self.base.read_at(offset, &mut buf[..from_base])?;
         }
         buf[from_base..].fill(0);
-        for op in &self.overlay.ops {
-            let start = op.offset().max(offset);
-            // `op.offset() + op.len()` was checked at replay.
-            let stop = (op.offset() + op.len()).min(end);
+        // The segment that starts at or before `offset` may reach into the range.
+        let from = self
+            .overlay
+            .segments
+            .range(..=offset)
+            .next_back()
+            .map_or(offset, |(&k, _)| k);
+        for (&at, seg) in self.overlay.segments.range(from..end) {
+            // `at + len` was checked at replay.
+            let start = at.max(offset);
+            let stop = (at + seg.len).min(end);
             if start >= stop {
                 continue;
             }
             let dst = &mut buf[to_usize(start - offset)?..to_usize(stop - offset)?];
-            match op {
+            match &self.overlay.ops[seg.op] {
                 Op::Zero { .. } => dst.fill(0),
-                Op::Data { offset: o, bytes } => {
-                    let from = to_usize(start - o)?;
-                    dst.copy_from_slice(&bytes[from..from + dst.len()]);
+                Op::Data { bytes, .. } => {
+                    let first = to_usize(seg.skip + (start - at))?;
+                    dst.copy_from_slice(&bytes[first..first + dst.len()]);
                 }
             }
         }
@@ -427,6 +468,19 @@ impl<S: ByteSource + ?Sized> ByteSource for Replayed<'_, S> {
 /// * [`Error::Corrupt`] when no valid, complete log sequence exists (2.3.3).
 /// * [`Error::Limit`] when the scan budget, the overlay cap or the file length cap is exceeded.
 /// * [`Error::Unsupported`], [`Error::Invalid`] from the header check.
+///
+/// ```
+#[doc = include_str!("../docs/tiny_image.txt")]
+/// use vhdkit::header;
+/// use vhdkit::log::{ReplayLimits, needed, replay};
+///
+/// let src = &image[..];
+/// let header = header::read_current(&src).unwrap().header;
+/// // The tiny image has a zero LogGuid: no log, nothing to replay.
+/// assert!(!needed(&header));
+/// let limits = ReplayLimits::new().with_overlay_cap(1 << 20);
+/// assert!(replay(&src, &header, limits).unwrap().is_none());
+/// ```
 pub fn replay<S: ByteSource + ?Sized>(
     source: &S,
     header: &Header,
@@ -458,6 +512,7 @@ pub fn replay<S: ByteSource + ?Sized>(
     }
     let mut overlay = Overlay {
         ops: Vec::new(),
+        segments: BTreeMap::new(),
         virtual_len: source.len().max(active.head.last_file_offset),
         entries: 0,
         head_sequence_number: active.head.sequence_number,
@@ -481,7 +536,7 @@ impl Overlay {
         let cost = match op {
             Op::Zero { .. } => ZERO_OP_COST,
             Op::Data { .. } => DATA_OP_COST,
-        };
+        } + WRITE_OVERHEAD;
         self.charged = self
             .charged
             .checked_add(cost)
@@ -495,8 +550,59 @@ impl Overlay {
             return Err(Error::Limit("replayed file length"));
         }
         self.virtual_len = self.virtual_len.max(end);
+        let start = op.offset();
         self.ops.push(op);
+        self.cover(start, end, self.ops.len() - 1);
         Ok(())
+    }
+
+    /// Make write `op`, which covers `start..end`, the visible one there: cut every segment it
+    /// overlaps. Each write adds at most two segments, so the work is amortised.
+    fn cover(&mut self, start: u64, end: u64, op: usize) {
+        if start == end {
+            return;
+        }
+        let from = self
+            .segments
+            .range(..=start)
+            .next_back()
+            .map_or(start, |(&k, _)| k);
+        let hit: Vec<(u64, Segment)> = self
+            .segments
+            .range(from..end)
+            .filter(|&(&k, s)| k + s.len > start)
+            .map(|(&k, &s)| (k, s))
+            .collect();
+        for (k, s) in hit {
+            self.segments.remove(&k);
+            if k < start {
+                self.segments.insert(
+                    k,
+                    Segment {
+                        len: start - k,
+                        ..s
+                    },
+                );
+            }
+            if k + s.len > end {
+                self.segments.insert(
+                    end,
+                    Segment {
+                        len: k + s.len - end,
+                        op: s.op,
+                        skip: s.skip + (end - k),
+                    },
+                );
+            }
+        }
+        self.segments.insert(
+            start,
+            Segment {
+                len: end - start,
+                op,
+                skip: 0,
+            },
+        );
     }
 }
 
@@ -692,6 +798,10 @@ fn find_active<S: ByteSource + ?Sized>(
 ) -> Result<Active, Error> {
     let size = ring.size;
     let mut budget = size.saturating_mul(SCAN_BUDGET_FACTOR);
+    // Each ring position is validated once: a sequence that wraps is re-walked from every sector
+    // before its tail, and without this memo that re-validation (CRC included) is quadratic and
+    // can exhaust the budget on a valid log. `None` is an entry that failed validation.
+    let mut seen: BTreeMap<u64, Option<EntryHeader>> = BTreeMap::new();
     let mut candidate: Option<Active> = None;
     let mut current_tail = 0u64;
     let mut old_tail = 0u64;
@@ -702,11 +812,18 @@ fn find_active<S: ByteSource + ?Sized>(
         let mut total = 0u64;
         let mut last: Option<EntryHeader> = None;
         loop {
-            let entry = match validate_entry(ring, head_pos, log_guid, &mut budget) {
-                Ok(info) => info.header,
-                Err(e @ (Error::Source | Error::Limit(_) | Error::Truncated)) => return Err(e),
-                Err(_) => break,
+            let outcome = if let Some(known) = seen.get(&head_pos) {
+                *known
+            } else {
+                let fresh = match validate_entry(ring, head_pos, log_guid, &mut budget) {
+                    Ok(info) => Some(info.header),
+                    Err(e @ (Error::Source | Error::Limit(_) | Error::Truncated)) => return Err(e),
+                    Err(_) => None,
+                };
+                seen.insert(head_pos, fresh);
+                fresh
             };
+            let Some(entry) = outcome else { break };
             if let Some(prev) = &last {
                 if prev.sequence_number.checked_add(1) != Some(entry.sequence_number) {
                     break;

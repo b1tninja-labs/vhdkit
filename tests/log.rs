@@ -10,8 +10,8 @@ use vhdkit::ByteSource;
 use vhdkit::crc32c::checksum;
 use vhdkit::header::Header;
 use vhdkit::log::{
-    Descriptor, ENTRY_HEADER_SIZE, EntryHeader, Overlay, ReplayLimits, assemble_sector, needed,
-    replay,
+    Descriptor, ENTRY_HEADER_SIZE, EntryHeader, Overlay, ReplayLimits, WRITE_OVERHEAD,
+    assemble_sector, needed, replay,
 };
 use vhdkit::{Error, Guid, MIB};
 
@@ -222,6 +222,27 @@ fn entry_with_bad_checksum_rejected() {
     }
     // The control: untouched, it replays.
     assert!(run(&image_with(&[(0, e)]), &h).unwrap().is_some());
+}
+
+#[test]
+fn checksum_covers_the_whole_entry_including_unused_descriptor_space() {
+    // 2.3.1.1: the CRC-32C is "computed over the entire entry" (EntryLength bytes). A byte in the
+    // descriptor sector past the last used descriptor slot changes nothing else, so only the
+    // checksum can refuse it.
+    let h = header(guid(7));
+    let e = E::new(1, 0, vec![data_at(3 * MIB, 1)]);
+    for flip in [64 + 32, 3000, 4095] {
+        let mut img = image_with(&[(0, e.clone())]);
+        img[LOG_OFF + flip] ^= 1;
+        assert!(
+            matches!(run(&img, &h), Err(Error::Corrupt(_))),
+            "flip {flip}"
+        );
+    }
+    // Bytes after the entry's EntryLength are not part of it.
+    let mut img = image_with(&[(0, e)]);
+    img[LOG_OFF + 2 * 4096 + 17] ^= 1;
+    assert!(run(&img, &h).unwrap().is_some());
 }
 
 #[test]
@@ -564,13 +585,36 @@ fn scan_terminates_on_adversarial_ring() {
     let ov = run(&img, &h).unwrap().unwrap();
     assert_eq!(ov.entry_count(), 1);
 
-    // (c) A long chain of valid, consecutive entries whose Tail never lies in the sequence: each
-    // start position rescans the rest of the chain, which is quadratic. The work budget turns it
-    // into an error instead of a long run.
+    // (c) A long chain of valid, consecutive entries whose Tail never lies in the sequence: every
+    // start position walks the rest of the chain. Each position is validated once, so this ends in
+    // "no valid sequence" and not in the work budget.
     let chain: Vec<(usize, E)> = (0..255)
         .map(|i| (i, E::new(1 + i as u64, 255, vec![])))
         .collect();
-    assert!(matches!(run(&image_with(&chain), &h), Err(Error::Limit(_))));
+    assert!(matches!(
+        run(&image_with(&chain), &h),
+        Err(Error::Corrupt(_))
+    ));
+}
+
+#[test]
+fn a_long_valid_sequence_that_wraps_the_ring_is_found() {
+    // Found by an independent review: sectors 150..255 hold sequence 1..=106 and sectors 0..99
+    // hold 107..=206, every Tail at sector 150, sectors 100..149 empty. That is one valid sequence
+    // (tail at 150, head at 99). The scan starts at sector 0, where the chain is not yet valid, and
+    // used to re-validate the rest of it from every sector until the work budget ran out.
+    let mut entries: Vec<(usize, E)> = Vec::new();
+    for i in 0..106 {
+        entries.push((150 + i, E::new(1 + i as u64, 150, vec![])));
+    }
+    for i in 0..100 {
+        entries.push((i, E::new(107 + i as u64, 150, vec![])));
+    }
+    let ov = run(&image_with(&entries), &header(guid(7)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ov.head_sequence_number(), 206);
+    assert_eq!(ov.entry_count(), 206);
 }
 
 #[test]
@@ -697,6 +741,28 @@ fn offsets_past_eof_extend_virtual_file() {
 }
 
 #[test]
+fn overlay_cap_charges_the_segment_index() {
+    // 100 disjoint zero descriptors: 32 bytes of payload each, but each also costs a list slot and
+    // index entries. A cap of 100 * 32 used to accept them; the index is now charged.
+    let h = header(guid(7));
+    let zeros: Vec<D> = (0..100u64)
+        .map(|i| D::Zero {
+            offset: 3 * MIB + i * 8192,
+            len: 4096,
+        })
+        .collect();
+    let img = image_with(&[(0, E::new(1, 0, zeros))]);
+    let payload_only = ReplayLimits::new().with_overlay_cap(100 * 32);
+    assert!(matches!(
+        replay(&img[..], &h, payload_only),
+        Err(Error::Limit(_))
+    ));
+    let charged = ReplayLimits::new().with_overlay_cap(100 * (32 + WRITE_OVERHEAD));
+    let ov = replay(&img[..], &h, charged).unwrap().unwrap();
+    assert_eq!(ov.charged(), 100 * (32 + WRITE_OVERHEAD));
+}
+
+#[test]
 fn overlay_cap_enforced() {
     let h = header(guid(7));
     let three = vec![
@@ -705,9 +771,10 @@ fn overlay_cap_enforced() {
         data_at(3 * MIB + 8192, 3),
     ];
     let img = image_with(&[(0, E::new(1, 0, three))]);
-    let tight = ReplayLimits::new().with_overlay_cap(2 * 4096);
+    let each = 4096 + WRITE_OVERHEAD;
+    let tight = ReplayLimits::new().with_overlay_cap(3 * each - 1);
     assert!(matches!(replay(&img[..], &h, tight), Err(Error::Limit(_))));
-    let exact = ReplayLimits::new().with_overlay_cap(3 * 4096);
+    let exact = ReplayLimits::new().with_overlay_cap(3 * each);
     assert!(replay(&img[..], &h, exact).unwrap().is_some());
     // A huge zero descriptor is one range, not a buffer: replays under a small cap.
     let big = E::new(
@@ -736,4 +803,91 @@ fn overlay_cap_enforced() {
     );
     let img = image_with(&[(0, wrap)]);
     assert!(run(&img, &h).is_err());
+}
+
+/// Overlapping writes of both kinds, in every order of cutting (a zero range inside a sector, a
+/// sector across the edge of a range, a range over several sectors), read back in odd-sized pieces,
+/// must equal the writes applied one after another to a plain copy.
+#[test]
+fn overlapping_writes_read_as_applied_in_order() {
+    let base = 2 * MIB;
+    let descs = vec![
+        data_at(base, 1),
+        data_at(base + 4096, 2),
+        data_at(base + 8192, 3),
+        D::Zero {
+            offset: base + 4096,
+            len: 8192,
+        },
+        data_at(base + 8192, 4),
+        D::Zero {
+            offset: base,
+            len: 4096,
+        },
+        data_at(base, 5),
+        data_at(base + 16384, 6),
+        D::Zero {
+            offset: base + 12288,
+            len: 16384,
+        },
+        data_at(base + 20480, 7),
+    ];
+    let mut img = image_with(&[(0, E::new(1, 0, descs.clone()))]);
+    let b = usize::try_from(base).unwrap();
+    let mut model = img.clone();
+    model.resize(b + 8 * 4096, 0);
+    img[b..b + 8 * 4096].fill(0xEE);
+    model[b..b + 8 * 4096].fill(0xEE);
+    for d in &descs {
+        match d {
+            D::Zero { offset, len } => {
+                let at = usize::try_from(*offset).unwrap();
+                model[at..at + usize::try_from(*len).unwrap()].fill(0);
+            }
+            D::Data { offset, payload } => {
+                let at = usize::try_from(*offset).unwrap();
+                model[at..at + 4096].copy_from_slice(payload);
+            }
+        }
+    }
+    let ov = run(&img, &header(guid(7))).unwrap().unwrap();
+    let over = ov.over(&img[..]);
+    for step in [1usize, 7, 1000, 4095, 4097, 12345] {
+        let mut at = b - 100;
+        while at + step <= b + 8 * 4096 {
+            let mut buf = vec![0u8; step];
+            over.read_at(at as u64, &mut buf).unwrap();
+            assert_eq!(buf, model[at..at + step], "step {step} at {at}");
+            at += step;
+        }
+    }
+}
+
+/// A read through the overlay must not walk every replayed write: a 1 MB log holds about 30,000
+/// zero descriptors, and the cost of one small read is then a product of two file-controlled numbers
+/// (writes times reads) unless the overlay is indexed. The bound is generous: indexed, the reads take
+/// milliseconds; scanning every write for each read takes many seconds.
+#[test]
+fn reads_through_many_writes_do_not_scan_every_write() {
+    let n = 30_000u64;
+    let descs: Vec<D> = (0..n)
+        .map(|i| D::Zero {
+            offset: 2 * MIB + i * 4096,
+            len: 4096,
+        })
+        .collect();
+    let mut img = image_with(&[(0, E::new(1, 0, descs))]);
+    img[usize::try_from(2 * MIB).unwrap() + 4096..][..4096].fill(0xEE);
+    let ov = run(&img, &header(guid(7))).unwrap().unwrap();
+    assert_eq!(ov.write_count(), 30_000);
+    let over = ov.over(&img[..]);
+    let start = std::time::Instant::now();
+    let mut buf = [0u8; 8];
+    for i in 0..50_000u64 {
+        over.read_at(2 * MIB + (i % n) * 4096 + 8, &mut buf)
+            .unwrap();
+        assert_eq!(buf, [0; 8]);
+    }
+    let took = start.elapsed();
+    assert!(took.as_secs_f64() < 2.0, "50,000 reads took {took:?}");
 }

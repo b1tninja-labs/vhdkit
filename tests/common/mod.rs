@@ -91,6 +91,9 @@ pub struct ImageBuilder {
     pub locator: Option<Vec<u8>>,
     pub log_guid: Guid,
     log: Option<(u64, u64)>,
+    /// The opt-in Windows layout (`windows_layout`): see there.
+    windows: bool,
+    win_log: Option<Vec<u8>>,
     bat: Vec<u64>,
     data: Vec<(u64, Vec<u8>)>,
     next_mb: u64,
@@ -112,6 +115,8 @@ impl ImageBuilder {
             locator: None,
             log_guid: Guid::ZERO,
             log: None,
+            windows: false,
+            win_log: None,
             bat: Vec::new(),
             data: Vec::new(),
             next_mb: 0,
@@ -149,18 +154,46 @@ impl ImageBuilder {
     fn layout(&mut self) {
         self.bat = vec![0; usize::try_from(self.total_entries()).unwrap()];
         self.bat_len = (self.total_entries() * 8).div_ceil(MB).max(1) * MB;
-        // header section 1 MB, BAT, metadata region 1 MB, then payload.
-        self.next_mb = 1 + self.bat_len / MB + 1;
+        if self.windows {
+            // header section 1 MB, log 1 MB, metadata 1 MB, BAT, then payload.
+            self.next_mb = 3 + self.bat_len / MB;
+        } else {
+            // header section 1 MB, BAT, metadata region 1 MB, then payload.
+            self.next_mb = 1 + self.bat_len / MB + 1;
+        }
         self.data.clear();
         self.log = None;
     }
 
     pub fn bat_offset(&self) -> u64 {
-        MB
+        if self.windows { 3 * MB } else { MB }
     }
 
     pub fn metadata_offset(&self) -> u64 {
-        MB + self.bat_len
+        if self.windows {
+            2 * MB
+        } else {
+            MB + self.bat_len
+        }
+    }
+
+    /// Opt in to the layout Windows (Hyper-V `New-VHD`) writes, as measured on nine real images
+    /// (`tests/windows_layout.rs`): a reserved 1 MiB log at 1 MiB that is never empty, metadata at
+    /// 2 MiB, the BAT at 3 MiB, header sequence numbers 4 and 5, six metadata items packed from
+    /// 0x10000 with no padding and a stale copy of the last table entry just past the table's
+    /// count. Call it first: it resets the layout. The default layout is untouched without it.
+    pub fn windows_layout(mut self) -> Self {
+        self.windows = true;
+        self.layout();
+        self
+    }
+
+    /// Replace the 1 MiB log region of the Windows layout (default: `windows_log` entries under a
+    /// `LogGuid` that no header carries). Set `log_guid` to make the header name it.
+    pub fn with_windows_log(mut self, region: Vec<u8>) -> Self {
+        assert!(self.windows && region.len() == MB as usize);
+        self.win_log = Some(region);
+        self
     }
 
     pub fn payload_index(&self, block: u64) -> usize {
@@ -221,7 +254,10 @@ impl ImageBuilder {
         h[32..48].copy_from_slice(self.data_write.as_bytes());
         h[48..64].copy_from_slice(self.log_guid.as_bytes());
         h[66..68].copy_from_slice(&1u16.to_le_bytes());
-        if let Some((off, len)) = self.log {
+        if self.windows {
+            put32(&mut h, 68, MB as u32);
+            put64(&mut h, 72, MB);
+        } else if let Some((off, len)) = self.log {
             put32(&mut h, 68, u32::try_from(len).unwrap());
             put64(&mut h, 72, off);
         }
@@ -230,6 +266,9 @@ impl ImageBuilder {
     }
 
     fn metadata(&self) -> Vec<u8> {
+        if self.windows {
+            return self.windows_metadata();
+        }
         // Items at 64 KB + 4 KB * i, so the table (32 + 32 * 6 bytes) never touches them.
         let mut items: Vec<(Guid, Vec<u8>, u32)> = Vec::new();
         let mut fp = vec![0u8; 8];
@@ -275,6 +314,59 @@ impl ImageBuilder {
         region
     }
 
+    /// The Windows metadata region: table order FileParameters, VirtualDiskSize, LogicalSectorSize,
+    /// PhysicalSectorSize, VirtualDiskID, ParentLocator; items packed from 0x10000 back to back
+    /// (8, 8, 4, 4, 16 bytes, the locator at 0x10028); a stale copy of the last table entry at
+    /// index `EntryCount`.
+    fn windows_metadata(&self) -> Vec<u8> {
+        let mut fp = vec![0u8; 8];
+        fp[0..4].copy_from_slice(&self.block_size.to_le_bytes());
+        let flags = u32::from(self.leave_allocated) | (u32::from(self.has_parent) << 1);
+        fp[4..8].copy_from_slice(&flags.to_le_bytes());
+        let mut items: Vec<(Guid, Vec<u8>, u32)> = vec![
+            (Guid::ITEM_FILE_PARAMETERS, fp, 4),
+            (
+                Guid::ITEM_VIRTUAL_DISK_SIZE,
+                self.disk_size.to_le_bytes().to_vec(),
+                6,
+            ),
+            (
+                Guid::ITEM_LOGICAL_SECTOR_SIZE,
+                self.lss.to_le_bytes().to_vec(),
+                6,
+            ),
+            (
+                Guid::ITEM_PHYSICAL_SECTOR_SIZE,
+                self.pss.to_le_bytes().to_vec(),
+                6,
+            ),
+            (
+                Guid::ITEM_VIRTUAL_DISK_ID,
+                self.disk_id.as_bytes().to_vec(),
+                6,
+            ),
+        ];
+        if let Some(l) = &self.locator {
+            items.push((Guid::ITEM_PARENT_LOCATOR, l.clone(), 4));
+        }
+        let mut region = vec![0u8; 1 << 20];
+        region[0..8].copy_from_slice(b"metadata");
+        region[10..12].copy_from_slice(&u16::try_from(items.len()).unwrap().to_le_bytes());
+        let mut off = 65536usize;
+        for (i, (id, bytes, flags)) in items.iter().enumerate() {
+            let at = 32 + 32 * i;
+            region[at..at + 16].copy_from_slice(id.as_bytes());
+            put32(&mut region, at + 16, u32::try_from(off).unwrap());
+            put32(&mut region, at + 20, u32::try_from(bytes.len()).unwrap());
+            put32(&mut region, at + 24, *flags);
+            region[off..off + bytes.len()].copy_from_slice(bytes);
+            off += bytes.len();
+        }
+        let last = 32 + 32 * (items.len() - 1);
+        region.copy_within(last..last + 32, 32 + 32 * items.len());
+        region
+    }
+
     fn region_table(&self) -> [u8; 65536] {
         let mut t = [0u8; 65536];
         t[0..4].copy_from_slice(b"regi");
@@ -298,9 +390,10 @@ impl ImageBuilder {
         let len = usize::try_from(self.next_mb * MB).unwrap();
         let mut img = vec![0u8; len];
         img[0..8].copy_from_slice(b"vhdxfile");
-        let h = self.header(1);
+        let (s1, s2) = if self.windows { (4, 5) } else { (1, 2) };
+        let h = self.header(s1);
         img[65536..65536 + 4096].copy_from_slice(&h);
-        let h2 = self.header(2);
+        let h2 = self.header(s2);
         img[131072..131072 + 4096].copy_from_slice(&h2);
         let t = self.region_table();
         img[196608..196608 + 65536].copy_from_slice(&t);
@@ -312,6 +405,13 @@ impl ImageBuilder {
         let meta = self.metadata();
         let meta_at = usize::try_from(self.metadata_offset()).unwrap();
         img[meta_at..meta_at + meta.len()].copy_from_slice(&meta);
+        if self.windows {
+            let log = self
+                .win_log
+                .clone()
+                .unwrap_or_else(|| windows_log(guid(0x7E), WIN_SEQ, 3 * MB, &[0xAB; 4096]));
+            img[MB as usize..2 * MB as usize].copy_from_slice(&log);
+        }
         for (off, bytes) in &self.data {
             let at = usize::try_from(*off).unwrap();
             img[at..at + bytes.len()].copy_from_slice(bytes);
@@ -351,6 +451,69 @@ pub fn log_entry_overwrite(
     put32(&mut e, 8188, u32::try_from(sequence & 0xFFFF_FFFF).unwrap());
     seal(&mut e, 4);
     e
+}
+
+/// The first sequence number of the Windows log: random-looking, high 32 bits non-zero.
+pub const WIN_SEQ: u64 = 0x5A3C_91E7_0000_1F42;
+
+/// A parent locator as Windows writes it: keys in the order `parent_linkage`,
+/// `absolute_win32_path` (plain `D:\...`, no `\\?\` prefix), `relative_path`, `volume_path`,
+/// `parent_linkage2` (the all-zero GUID in braces). Strings are packed with no padding or NUL.
+pub fn windows_locator(linkage: Guid, absolute: &str, relative: &str, volume: &str) -> Vec<u8> {
+    locator(&[
+        ("parent_linkage", &braced(linkage)),
+        ("absolute_win32_path", absolute),
+        ("relative_path", relative),
+        ("volume_path", volume),
+        ("parent_linkage2", &braced(Guid::ZERO)),
+    ])
+}
+
+/// The 1 MiB log region Windows leaves in a freshly created image: two valid, checksummed entries
+/// under `guid`. The first has no descriptors and Tail 0; the second, at 4096, has Tail 4096 and
+/// 16 descriptors (one data descriptor writing `sector` at `data_at`, then 15 zero descriptors over
+/// the following sectors). Sequence numbers are `seq` and `seq + 1`.
+pub fn windows_log(guid: Guid, seq: u64, data_at: u64, sector: &[u8; 4096]) -> Vec<u8> {
+    let mut region = vec![0u8; 1 << 20];
+    // Entry 1: header only, one sector.
+    let mut e1 = vec![0u8; 4096];
+    log_header(&mut e1, guid, seq, 0, 0);
+    seal(&mut e1, 4);
+    region[..4096].copy_from_slice(&e1);
+    // Entry 2: sector 0 holds the header and 16 descriptors, sector 1 the data sector.
+    let seq2 = seq + 1;
+    let mut e2 = vec![0u8; 8192];
+    log_header(&mut e2, guid, seq2, 4096, 16);
+    e2[64..68].copy_from_slice(b"desc");
+    e2[68..72].copy_from_slice(&sector[4092..4096]);
+    e2[72..80].copy_from_slice(&sector[0..8]);
+    put64(&mut e2, 80, data_at);
+    put64(&mut e2, 88, seq2);
+    for k in 1..16usize {
+        let at = 64 + 32 * k;
+        e2[at..at + 4].copy_from_slice(b"zero");
+        put64(&mut e2, at + 8, 4096);
+        put64(&mut e2, at + 16, data_at + 4096 * k as u64);
+        put64(&mut e2, at + 24, seq2);
+    }
+    e2[4096..4100].copy_from_slice(b"data");
+    put32(&mut e2, 4100, u32::try_from(seq2 >> 32).unwrap());
+    e2[4104..8188].copy_from_slice(&sector[8..4092]);
+    put32(&mut e2, 8188, u32::try_from(seq2 & 0xFFFF_FFFF).unwrap());
+    seal(&mut e2, 4);
+    region[4096..4096 + 8192].copy_from_slice(&e2);
+    region
+}
+
+fn log_header(e: &mut [u8], guid: Guid, seq: u64, tail: u32, descriptors: u32) {
+    e[0..4].copy_from_slice(b"loge");
+    put32(e, 8, u32::try_from(e.len()).unwrap());
+    put32(e, 12, tail);
+    put64(e, 16, seq);
+    put32(e, 24, descriptors);
+    e[32..48].copy_from_slice(guid.as_bytes());
+    put64(e, 48, 4 * MB);
+    put64(e, 56, 4 * MB);
 }
 
 /// Opens parents by the path text in the candidates, from a fixed table; records what it was asked.

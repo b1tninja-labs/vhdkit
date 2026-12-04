@@ -43,8 +43,10 @@ following were **unread**, not "absent":
   bitmap block; the exponent was lost in extraction, so this is **not** taken from the page. It is derivable from the
   stated facts that a bitmap block is 1 MB and holds one bit per sector, and the derivation must be checked against
   the figure.
-- GUIDs: the known region and metadata-item GUIDs are printed in the tables of 2.2.3.2 and 2.6.2 with the group
-  breaks lost or shifted (for example `2DC27766-F623-4200-9D64115E9BFD4A08`). The GUID byte order on disk is **not
+- GUIDs: the known region and metadata-item GUIDs are printed in the tables of 2.2.3.2 and 2.6.2. An earlier note
+  here said the extraction had lost a group break in the BAT GUID; the openspecs text served by the MCP shows it
+  intact (`2DC27766-F623-4200-9D64-115E9BFD4A08`), so that claim is withdrawn (check the other GUIDs against the
+  served text, not against this note). The GUID byte order on disk is **not
   stated in the sections read**; settle it from the PDF before M1.
 - Section 3, "Structure Examples", says "None": there is **no specification test vector** for [MS-VHDX]. All vectors
   are hand-built from the layouts or come from an owner-supplied real image, and each test must say which.
@@ -112,7 +114,7 @@ Closes `ROADMAP.md` row `vhdx.spec.figures`, except R7.
 | R6 | Offsets within each structure (bytes): **file type identifier** Signature 0 (8), Creator 8 (512); **header** Signature 0 (4), Checksum 4 (4), SequenceNumber 8 (8), FileWriteGuid 16 (16), DataWriteGuid 32 (16), LogGuid 48 (16), LogVersion 64 (2), Version 66 (2), LogLength 68 (4), LogOffset 72 (8), Reserved 80 (4016); **region table header** Signature 0, Checksum 4, EntryCount 8, Reserved 12 (4 each); **region table entry** Guid 0 (16), FileOffset 16 (8), Length 24 (4), Required 28 (4); **log entry header** Signature 0, Checksum 4, EntryLength 8, Tail 12 (4 each), SequenceNumber 16 (8), DescriptorCount 24 (4), Reserved 28 (4), LogGuid 32 (16), FlushedFileOffset 48 (8), LastFileOffset 56 (8); **zero descriptor** ZeroSignature 0, Reserved 4, ZeroLength 8 (8), FileOffset 16 (8), SequenceNumber 24 (8); **data descriptor** DataSignature 0, TrailingBytes 4, LeadingBytes 8 (8), FileOffset 16 (8), SequenceNumber 24 (8); **data sector** DataSignature 0, SequenceHigh 4, Data 8 (4084), SequenceLow 4092; **metadata table header** Signature 0 (8), Reserved 8 (2), EntryCount 10 (2), Reserved2 12 (20); **metadata table entry** ItemId 0 (16), Offset 16, Length 20, flags 24 (bit 0 IsUser, bit 1 IsVirtualDisk, bit 2 IsRequired, 29 reserved bits), Reserved2 28; **File Parameters** BlockSize 0 (4), flags 4 (bit 0 LeaveBlockAllocated, bit 1 HasParent, 30 reserved); **Virtual Disk Size** 8 bytes; **Virtual Disk ID** 16; **Logical and Physical Sector Size** 4 each; **parent locator header** LocatorType 0 (16), Reserved 16 (2), KeyValueCount 18 (2); **parent locator entry** KeyOffset 0, ValueOffset 4 (4 each), KeyLength 8 (2), ValueLength 10 (2); **BAT entry** State bits 0 to 2, Reserved bits 3 to 19, FileOffsetMB bits 20 to 63 | 2.2.1, 2.2.2, 2.2.3.1, 2.2.3.2, 2.3.1.1 to 2.3.1.4, 2.5.1, 2.6.1.1, 2.6.1.2, 2.6.2.1 to 2.6.2.6.2 (figures, pp.10 to 31) | Header 80 + 4016 = 4096 (4-KB structure); log entry header 64 ("64-byte header", 2.3.1), descriptors 32 ("32-byte descriptors"), first descriptor sector 64 + 126 * 32 = 4096 and later ones 128 * 32 = 4096 (2.3.1); data sector 4 + 4 + 4084 + 4 = 4096; region entry 32 and header 16, so 2,047 entries fit in 64 KB (2.2.3.1); metadata header 32 and entry 32, so 32 + 2,047 * 32 = 65,536 = 64 KB exactly (2.6, 2.6.1.1); parent locator header 20 and entry 12 (2.6.2.6) |
 | R6a | The header field order in the flattened text is out of sequence only because the figure crosses a page break (pp.10 and 11); in content-stream order it is Signature, Checksum, SequenceNumber, FileWriteGuid, DataWriteGuid, LogGuid, LogVersion and Version on one row (LogVersion left, so lower address), LogLength, LogOffset, Reserved | 2.2.2 (p.10 to 11) | R6 sums |
 | R6b | Signatures are text in byte order: `vhdxfile`, `head`, `regi`, `loge`, `zero`, `desc`, `data`, `metadata` ("UTF-8 characters are not multibyte values and are not stored in little-endian format", 2); `Required` and flag fields are little-endian words | 2, 2.2.1 to 2.6.1.1 | the hex values the text prints (for example 0x68656164 for `head`) are the characters read as a big-endian number |
-| R7 | **GUID byte order is not stated.** 2.2.3.2 says only "a GUID in binary form". The crate assumes the packet representation of [MS-DTYP] 2.3.4.2 (read from `D:\reference\msos\extracted\ms-dtyp.json`, p.32): Data1, Data2 and Data3 little-endian, Data4 as eight bytes in order. **Unverified**; needs an owner-supplied real image or another Microsoft document that states it | 2.2.3.2; [MS-DTYP] 2.3.4.2 | none |
+| R7 | **GUID byte order is not stated; confirmed on real images 2026-12-03 (see "Real-image check").** 2.2.3.2 says only "a GUID in binary form". The crate assumes the packet representation of [MS-DTYP] 2.3.4.2 (read from `D:\reference\msos\extracted\ms-dtyp.json`, p.32): Data1, Data2 and Data3 little-endian, Data4 as eight bytes in order. **Unverified**; needs an owner-supplied real image or another Microsoft document that states it | 2.2.3.2; [MS-DTYP] 2.3.4.2 | none |
 | R8 | Known region GUIDs: BAT 2DC27766-F623-4200-9D64-115E9BFD4A08, metadata 8B7CA206-4790-4B9A-B8FE-575F050F886E, both required. Known metadata items (IsUser, IsVirtualDisk, IsRequired): File Parameters CAA16737-FA36-4D43-B3B6-33F0AA44E76B (False, False, True); Virtual Disk Size 2FA54224-CD1B-4876-B211-5DBED83BF4B8 (False, True, True); Virtual Disk ID BECA12AB-B2E6-4523-93EF-C309E000C746 (False, True, True); Logical Sector Size 8141BF1D-A96F-4709-BA47-F233A8FAAB5F (False, True, True); Physical Sector Size CDA348C7-445D-4471-9CC9-E9885251C556 (False, True, True); Parent Locator A8D35F2D-B30B-454D-ABF7-D3D84834AB0C (False, False, True). VHDX parent locator type B04AEFB7-D19E-4A81-B789-25B8E9445913 | 2.2.3.2 (p.14), 2.6.2 (p.28), 2.6.2.6.3 (p.31) | the group breaks that the extraction shifted are fixed by the `-raw` order, where each name is followed by its three GUID lines; the six GUIDs are in the table's row order |
 | R9 | "At most 64 TB" is read as 64 * 2^40 bytes: the document uses binary units throughout (64-KB table, 4-KB sectors, 1-MB alignment). **Interpretation, unverified** | 2.6.2.2 | |
 | R10 | 2.6.2.6.3 prints "The parent_linkage entry MUST be present, and parent_linkage2 can't be present" (sic). Appendix A note 12 says the second field exists so the parent's write GUID can be changed during a merge, which only makes sense if it can be present. `ROADMAP.md` treats it as optional. **Unverified** | 2.6.2.6.3, Appendix A <12> | |
@@ -164,7 +166,11 @@ vectors taken from a published document remain the CRC-32C ones.
 
 - Header `Reserved` "MUST be set to 0 and ignored": ignored. Entry offset and length are multiples of 1 MB, offset at
   least 1 MB. Objects must not overlap each other, the log, or BAT blocks (the last belongs to `vhdx.bat.offsets`).
-- Crate choices (spec silent): a zero `Length` is refused; any non-zero `Required` word counts as required (only 1 is
+- Decision 2026-12-03 (review finding): 2.2.3.2 says only that `Length` "MUST be a multiple of 1 MB", which 0 satisfies, so a zero
+  `Length` is accepted by `RegionTable::parse` and skipped when it is an unknown optional region (an empty region overlaps
+  nothing); a zero-length BAT or metadata region is refused by `resolve`, and a `Required` = 1 unknown region stays
+  unsupported.
+- Crate choices (spec silent): any non-zero `Required` word counts as required (only 1 is
   defined); the first valid copy is used (D8), and `TableRead` reports whether the other copy was valid and whether the
   two agree; a known region with `Required` = 0 is still accepted.
 
@@ -200,12 +206,18 @@ vectors taken from a published document remain the CRC-32C ones.
 - Crate choices: an entry may wrap past the ring end, sector by sector (spec not explicit; unconfirmed against Windows);
   the scan stops when the new tail is `<=` the old one (2.3.3 step 7 reads `<`; equality loops forever); the scan reads
   at most 16 times the log length, then `Error::Limit`; bytes past EOF that no descriptor wrote read as zeros; the
-  overlay charges 4,096 per data descriptor and 32 per zero descriptor (default cap 64 MiB, `with_overlay_cap` lowers
-  it); the replayed file length is capped at 2^50; a descriptor end that overflows is invalid. `needed()` is a non-zero
+  overlay charges 4,096 per data descriptor and 32 per zero descriptor, plus 128 (`log::WRITE_OVERHEAD`) per descriptor
+  of either kind for the write list and the visible-segment index (default cap 64 MiB, `with_overlay_cap` lowers
+  it; `OpenOptions::with_chain_overlay_budget` caps the sum over a parent chain, off by default); the replayed file length is capped at 2^50; a descriptor end that overflows is invalid. `needed()` is a non-zero
   LogGuid with a non-zero LogLength, so it cannot tell an empty initialised log from a populated one: a populated ring
   with no valid sequence is `Corrupt`; whether that is right for a freshly created image needs a real image.
 - One mutation survives by design: the `total + len > size` guard in `find_active` looks unreachable and is kept as
   defence in depth.
+
+Region table `EntryCount` over 2,047 (2.2.3.1, "MUST be less than or equal to 2,047"): read on 2026-12-03 from the
+served text. The specification makes such a table invalid, so a file whose two copies both carry one is "no valid
+region table" (`Error::Corrupt`, CLI exit 2), not a resource limit (exit 3); `region::read` folds the parser's
+`Limit` into that on purpose.
 
 ### Parent locator (2.6.2.6 to 2.6.2.6.3)
 
@@ -233,8 +245,8 @@ All images are **derived**, built by the test builders from R1 to R6, R8 and R12
   present block splits at sector granularity and a range starting inside a sector keeps its byte alignment.
 - A log that needs replay is refused with `Unsupported` unless replay is requested; replay is in memory and the source
   is never written (a test compares the image bytes before and after).
-- Chain: iterative, identity fed to `ChainGuard` is each file's Virtual Disk ID (which also catches two copies of one
-  file); a parent not found is `Invalid`; a parent shorter than its child fails at read time with the parent's range
+- Chain: iterative, identity fed to `ChainGuard` is each file's header FileWriteGuid (which also catches two copies of one
+  file; it was the Virtual Disk ID until 2026-12-04, see "Windows-written images"); a parent not found is `Invalid`; a parent shorter than its child fails at read time with the parent's range
   error (open question: zeros or error). `Image::open` does not run `validate_bat` (one read per entry); callers ask.
 - Defaults for the owner (D6): chain depth 64, file length 2^50, `inspect` budget 8 MiB read and 4,096 entries scanned.
 - Bug found by the reader and fixed in `Bat::validate_all`: the last chunk of a differencing BAT is padded with entries
@@ -242,3 +254,105 @@ All images are **derived**, built by the test builders from R1 to R6, R8 and R12
   block count is not a multiple of the chunk ratio. Regression test `diff::whole_table_scan_accepts_the_padded_last_chunk`.
 - Weaker than the rows claim: `vhdx.hostile.alloc` has no allocator count (see ROADMAP); `vhdx.hostile.truncate` flips
   the bytes of the small structures, not every byte of the BAT or payload.
+
+## The command-line crate (2026-12-03)
+
+`vhdkit-cli/` is a separate crate (D3) that wraps `inspect` for a caller that runs it as a child process. Its GUID
+text is the lowercase 8-4-4-4-12 form of the MS-DTYP packet byte order, **unverified** (R7, D9). A real-image check that
+needs no Hyper-V: write a VHDX with a tool that does not (`diskpart` `create vdisk` from an elevated prompt uses the
+Virtual Disk Service; `qemu-img create -f vhdx` if installed; or any image the owner supplies), read the 16 bytes of the
+BAT region entry in the region table at 192 KB, and compare them with the region GUID in R8. If the bytes are
+`66 77 C2 2D 23 F6 00 42 9D 64 11 5E 9B FD 4A 08`, the first three fields are little-endian and R7 closes. The same file's
+header gives a FileWriteGuid to compare against any tool that prints it. Neither `qemu-img` nor an elevated `diskpart`
+was available in the session that wrote this, so it was not run.
+
+## Differencing child larger than its parent (2026-12-03)
+
+- Decision (a default the owner may reverse, `docs/owner-decisions.md` 19a): 2.6.2.4 requires the child and parent to
+  have the same logical sector size and says nothing about equal virtual sizes. A parent run that lies beyond the
+  parent's virtual size reads as zeros, and `plan_read` cuts the `Parent` extent at the parent's end and reports the
+  rest as `Zero`, so a plan never promises bytes the parent cannot give. What Windows does for that range is
+  **unverified**.
+
+## Re-check against the served text (2026-12-02)
+
+MS-VHDX, MS-DTYP, MS-RSVD and MS-ERREF are now in the openspecs collection. Re-read: MS-VHDX 2.6.2.6.3 says
+`parent_linkage` MUST be present and `parent_linkage2` "can't be present"; the value is a lowercase string with
+braces; the parent's DataWriteGuid must match one of the two fields; paths are evaluated relative_path, volume_path,
+absolute_win32_path. This agrees with the code (which tolerates a present `parent_linkage2`, since an image may carry
+one). MS-DTYP 2.3.4.2 (packet GUID) gives Data1, Data2 and Data3 little-endian, Data4 as bytes. MS-VHDX itself does
+not say the file stores GUIDs in the packet form, so R7 / D9 stay unverified until a real image is read.
+
+## Real-image check (2026-12-03)
+
+R7 is closed by observation. Seven real VHDX files already on the development machine were read, structure bytes
+only (offsets 0 to 0x180000, opened read-only with share read/write/delete, nothing copied or written): six WSL
+`swap.vhdx` disks and one Docker Desktop `docker_data.vhdx`. On all seven: `vhdxfile` at 0, `head` at 0x10000 and
+0x20000, `regi` at 0x30000 and 0x40000 with two entries. Entry 0 (BAT, required, offset 0x300000) is
+`66 77 C2 2D 23 F6 00 42 9D 64 11 5E 9B FD 4A 08`; entry 1 (metadata, required, offset 0x200000) is
+`06 A2 7C 8B 90 47 9A 4B B8 FE 57 5F 05 0F 88 6E`. These are the MS-DTYP 2.3.4.2 packet form of the strings in
+2.2.3.2: Data1, Data2 and Data3 little-endian, Data4 in order. The big-endian text order is contradicted.
+`vhdkit-cli inspect` returned `ok` on all seven (dynamic, 1 MiB blocks, 512-byte logical and 4096-byte physical
+sectors; the Docker disk reports a 1 TiB virtual size), and reported a pending log on five of the six swap disks
+without failing. What this does not cover: a differencing image (none was found, so `parent_linkage` matching and
+the locator path rules are still tested on derived images only), a fixed image, and images written by Hyper-V
+itself. The disk-identifying GUIDs (Virtual Disk ID, write GUIDs) were not recorded.
+
+## Windows-written images (2026-12-04)
+
+Nine VHDX files were made with the Hyper-V cmdlet `New-VHD` on this Windows 11 machine (no elevation needed) and
+read by `vhdkit-cli inspect` and by the library: dynamic (32 MiB blocks), fixed, 4096-byte logical sectors, 512
+logical with 4096 physical, 1 MiB blocks, 256 MiB blocks, a 2 TiB dynamic disk, a differencing child and a
+differencing grandchild. All opened; the disk types, block sizes, sector sizes and virtual sizes were as requested.
+The parent locator written by Windows holds the keys `parent_linkage`, `absolute_win32_path`, `relative_path`,
+`volume_path` and `parent_linkage2` (the last all zero), and `parent_linkage` equals the parent's header
+`DataWriteGuid`, as 2.6.2.6.3 says.
+
+**Defect found.** Windows gives a differencing child the same Virtual Disk ID and the same header `DataWriteGuid` as its
+parent (checked in the file bytes: the GUID appears in both headers, in the Virtual Disk ID metadata item and in the
+parent locator of the child). Only the header `FileWriteGuid` differs. `open_chain` fed the Virtual Disk ID to
+`ChainGuard`, so every genuine Windows differencing chain failed with `Corrupt("parent chain loop")`. It now feeds the
+`FileWriteGuid`; `diff::a_child_that_shares_its_parents_disk_and_data_write_ids_is_not_a_loop` fails with the old
+identity. Every test image builder now sets a distinct `file_write` per file. This also means the Virtual Disk ID is
+no identity of a file, only of the disk.
+
+`tests/real_images.rs` opens every `.vhdx` in the directory named by `VHDKIT_REAL_DIR` (skipped when unset; no image
+is stored in the repository, so CI does not run it) and walks the chains. Not covered: a Windows image with data
+written (mounting needs elevation), a log written by Windows, and images from the evaluation VMs.
+
+Audit of the nine files against the test builder and the parsers (2026-12-04, three read-only passes). No file was
+rejected or mishandled. What the real files showed, and what was done about it:
+
+- Layout: Windows reserves a 1 MiB log at 1 MiB with a zero `LogGuid` in both headers (so `log::needed` is false), then
+  metadata at 2 MiB and the BAT at 3 MiB; the region table lists the BAT first. The log is not empty: it holds
+  Windows-written entries (random 64-bit sequence numbers with non-zero high halves, an entry with no descriptors and
+  `Tail` 0, then one with 16 descriptors). Patching a copy's `LogGuid` to the entries' GUID made `log::replay` accept
+  all nine, with the replayed view equal to the file. The builder had none of this; `tests/windows_layout.rs` (a
+  separate change) now builds it.
+- Metadata: items packed contiguously from 0x10000 with no padding, table order FileParameters, VirtualDiskSize,
+  LogicalSectorSize, PhysicalSectorSize, VirtualDiskID, ParentLocator, and a stale copy of the last table entry just
+  after the table (index EntryCount). The parser reads only EntryCount entries, so it is accepted; a "table tail must be
+  zero" check would reject every Windows file.
+- Parent locator: five entries in the order `parent_linkage`, `absolute_win32_path`, `relative_path`, `volume_path`,
+  `parent_linkage2`, strings packed with no padding or trailing NUL, linkage braced and lowercase. `absolute_win32_path`
+  is a plain `D:\...` path, **not** `\?\`-prefixed as the specification says (D17, no path validation, stands).
+  `volume_path` has no drive letter. `parent_linkage2` is the all-zero GUID, which `check_linkage` now treats as "no
+  second linkage" (it used to match a parent whose `DataWriteGuid` is zero); `parent::an_all_zero_linkage2_names_no_parent`
+  fails without that.
+- `parent_linkage` equals the `DataWriteGuid` shared by a child, its parent and its grandparent, so it cannot tell them
+  apart; callers pin a parent by path and `FileWriteGuid`.
+- Not covered by any real file: allocated dynamic blocks, `PARTIALLY_PRESENT`, a present sector bitmap entry and its bit
+  order (every dynamic BAT is all zero), user metadata, a non-zero `LogGuid` written by Windows, a log that wraps, two
+  region table copies that disagree, a differencing image that holds data.
+
+## Read amplification through a parent (2026-12-04)
+
+The Windows-layout fuzzer found that `read_at` of 1 MiB over a partially present block with an alternating sector
+bitmap requested about 68 MB through the source: about 2048 extents, half of them `Parent`, and each parent read planned
+itself with a fresh 64 KiB BAT window (one refill per extent, about 128 times the data). It reproduced with the default
+builder too, so it was not specific to the Windows layout. A plan now sizes its window to the entries its range can
+touch (`EntryWindow::for_entries`: the blocks spanned, the interleaved bitmap entries, and slack), so a short read costs
+a few dozen bytes of BAT; an entry outside the window refills, so correctness is unchanged. Test:
+`diff::a_read_over_many_parent_extents_does_not_reread_the_bat_window_per_extent` (it requested 67,862,720 bytes before
+the change). The fuzzer's temporary allowance for this is removed, so the Windows-layout tests run under the original
+byte bound.

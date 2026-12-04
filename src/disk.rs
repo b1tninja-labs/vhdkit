@@ -17,12 +17,15 @@
 //!
 //! A differencing image's parents are found by a [`ParentOpener`] the caller supplies; this crate
 //! never opens a path. [`Image::open_chain`] walks the chain iteratively with a depth cap and a seen
-//! set, keyed on each file's Virtual Disk ID.
+//! set, keyed on each file's header `FileWriteGuid` (Windows gives a differencing child its parent's
+//! Virtual Disk ID).
+
+use core::fmt;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::bat::{Bat, Geometry, PayloadState};
+use crate::bat::{Bat, EntryWindow, Geometry, PayloadState};
 use crate::header::{self, FileTypeIdentifier, Header};
 use crate::log::{self, Overlay, ReplayLimits};
 use crate::meta::Metadata;
@@ -85,6 +88,7 @@ pub struct OpenOptions {
     replay_limits: ReplayLimits,
     max_file_len: u64,
     max_chain_depth: usize,
+    chain_overlay_budget: Option<u64>,
 }
 
 impl Default for OpenOptions {
@@ -94,6 +98,7 @@ impl Default for OpenOptions {
             replay_limits: ReplayLimits::default(),
             max_file_len: DEFAULT_MAX_FILE_LEN,
             max_chain_depth: DEFAULT_MAX_CHAIN_DEPTH,
+            chain_overlay_budget: None,
         }
     }
 }
@@ -131,6 +136,17 @@ impl OpenOptions {
     #[must_use]
     pub const fn with_max_chain_depth(mut self, depth: usize) -> Self {
         self.max_chain_depth = depth;
+        self
+    }
+
+    /// Cap the overlay memory of a whole parent chain at `bytes`, summed over every file that
+    /// replays a log. The default is no chain-wide cap (`None`): each file is held only to the
+    /// per-file cap of [`ReplayLimits`], so a chain of `max_chain_depth` files may hold that many
+    /// times the per-file cap. A file whose replay would take the total over `bytes` fails with
+    /// [`Error::Limit`].
+    #[must_use]
+    pub const fn with_chain_overlay_budget(mut self, bytes: u64) -> Self {
+        self.chain_overlay_budget = Some(bytes);
         self
     }
 }
@@ -219,9 +235,37 @@ pub struct Image<S> {
     replayed: bool,
 }
 
+impl<S> fmt::Debug for Image<S> {
+    /// Prints the header, the BAT geometry and whether the image is differencing; the byte source
+    /// is not printed, so `S` needs no `Debug`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Image")
+            .field("header", &self.header)
+            .field("geometry", self.bat.geometry())
+            .field("has_parent", &self.meta.file_parameters.has_parent)
+            .field("replayed", &self.replayed)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S: ByteSource> Image<S> {
     /// Open one image. A differencing image opens without its parent; reads that need the parent
     /// fail until it is supplied through [`open_chain`](Self::open_chain).
+    ///
+    /// ```
+    #[doc = include_str!("../docs/tiny_image.txt")]
+    /// use vhdkit::disk::{Image, OpenOptions};
+    ///
+    /// let img = Image::open(&image[..], &OpenOptions::new()).unwrap();
+    /// assert_eq!(img.virtual_size(), 1 << 20);
+    /// assert!(!img.has_parent());
+    ///
+    /// // A source over `max_file_len` is refused before any byte is read.
+    /// let small = OpenOptions::new().with_max_file_len(1024);
+    /// assert!(Image::open(&image[..], &small).is_err());
+    /// // So is a buffer that holds no image.
+    /// assert!(Image::open(&[0u8; 4096][..], &OpenOptions::new()).is_err());
+    /// ```
     ///
     /// # Errors
     ///
@@ -270,7 +314,7 @@ impl<S: ByteSource> Image<S> {
     /// For each differencing file the locator's candidates go to the opener; the parent it returns
     /// is opened, its header `DataWriteGuid` must match the recorded linkage (2.6.2.6.3), and its
     /// logical sector size must equal the child's. The walk is iterative. Each file enters a
-    /// [`ChainGuard`] under its **Virtual Disk ID**, so a file that names itself, or a cycle through
+    /// [`ChainGuard`] under its header **FileWriteGuid** (not its Virtual Disk ID: Windows gives a differencing child the same Virtual Disk ID and `DataWriteGuid` as its parent), so a file that names itself, or a cycle through
     /// several files, is an error, as is a chain deeper than `max_chain_depth`.
     ///
     /// # Errors
@@ -278,14 +322,37 @@ impl<S: ByteSource> Image<S> {
     /// As [`open`](Self::open) for every file, [`Error::Invalid`] for a parent not found, a linkage
     /// mismatch or a sector size mismatch, [`Error::Corrupt`] for a loop and [`Error::Limit`] for a
     /// chain over the depth cap.
+    ///
+    /// ```
+    #[doc = include_str!("../docs/tiny_image.txt")]
+    /// use vhdkit::Error;
+    /// use vhdkit::disk::{Image, OpenOptions, ParentOpener};
+    /// use vhdkit::parent::Candidate;
+    ///
+    /// /// Looks parents up in a table; this one is empty, so it never finds one.
+    /// struct NoParents;
+    /// impl<'a> ParentOpener<&'a [u8]> for NoParents {
+    ///     fn open_parent(&mut self, candidates: &[Candidate<'_>]) -> Result<Option<&'a [u8]>, Error> {
+    ///         // A real opener tries `candidates` in order, by `kind` and `path`.
+    ///         let _ = candidates;
+    ///         Ok(None)
+    ///     }
+    /// }
+    ///
+    /// // A non-differencing image has no parent, so the opener is never asked.
+    /// let img = Image::open_chain(&image[..], &OpenOptions::new(), &mut NoParents).unwrap();
+    /// assert!(img.parent().is_none());
+    /// ```
     pub fn open_chain<O: ParentOpener<S>>(
         source: S,
         options: &OpenOptions,
         opener: &mut O,
     ) -> Result<Self, Error> {
         let mut guard = ChainGuard::new(options.max_chain_depth);
-        let first = Self::open(source, options)?;
-        guard.enter(first.virtual_disk_id())?;
+        let mut spent = 0u64;
+        let first = Self::open(source, &Self::within_budget(options, spent))?;
+        spent = spent.saturating_add(first.overlay_charged());
+        guard.enter(first.file_write_guid())?;
         let mut chain = alloc::vec![first];
         while let Some((vp, sector)) = chain.last().and_then(|child| {
             child
@@ -298,12 +365,13 @@ impl<S: ByteSource> Image<S> {
             let src = opener
                 .open_parent(&candidates)?
                 .ok_or(Error::Invalid("parent not found"))?;
-            let parent = Self::open(src, options)?;
+            let parent = Self::open(src, &Self::within_budget(options, spent))?;
+            spent = spent.saturating_add(parent.overlay_charged());
             vp.check_linkage(parent.data_write_guid())?;
             if parent.logical_sector_size() != sector {
                 return Err(Error::Invalid("parent logical sector size differs"));
             }
-            guard.enter(parent.virtual_disk_id())?;
+            guard.enter(parent.file_write_guid())?;
             chain.push(parent);
         }
         let mut next: Option<Box<Self>> = None;
@@ -312,6 +380,27 @@ impl<S: ByteSource> Image<S> {
             next = Some(Box::new(image));
         }
         next.map(|b| *b).ok_or(Error::Corrupt("empty chain"))
+    }
+
+    /// The options for the next file of a chain: the per-file overlay cap lowered to what the
+    /// chain-wide budget has left, when there is a budget.
+    fn within_budget(options: &OpenOptions, spent: u64) -> OpenOptions {
+        let mut o = *options;
+        if let Some(budget) = options.chain_overlay_budget {
+            let left = budget.saturating_sub(spent);
+            o.replay_limits = o
+                .replay_limits
+                .with_overlay_cap(o.replay_limits.overlay_cap().min(left));
+        }
+        o
+    }
+
+    /// The overlay memory this file holds, zero when its log was not replayed.
+    fn overlay_charged(&self) -> u64 {
+        match &self.backing {
+            Backing::Plain(_) => 0,
+            Backing::Replayed { overlay, .. } => overlay.charged(),
+        }
     }
 
     /// The current header the image was opened with.
@@ -416,6 +505,19 @@ impl<S: ByteSource> Image<S> {
     ///
     /// [`Error::Invalid`] when the range passes the end of the virtual disk. The iterator's items
     /// carry the errors of the BAT entries and the sector bitmap it meets; it ends after the first.
+    ///
+    /// ```
+    #[doc = include_str!("../docs/tiny_image.txt")]
+    /// use vhdkit::disk::{Extent, Image, OpenOptions};
+    ///
+    /// let img = Image::open(&image[..], &OpenOptions::new()).unwrap();
+    /// let extents: Vec<Extent> = img.plan_read(0, 4096).unwrap().collect::<Result<_, _>>().unwrap();
+    /// // The block is mapped at 3 MiB in the file: the whole range is one run of file bytes.
+    /// assert_eq!(extents, [Extent::File { offset: 3 << 20, len: 4096 }]);
+    ///
+    /// // A range past the end of the virtual disk is refused up front.
+    /// assert!(img.plan_read(1 << 20, 1).is_err());
+    /// ```
     pub fn plan_read(&self, offset: u64, len: u64) -> Result<Plan<'_, S>, Error> {
         let end = offset
             .checked_add(len)
@@ -423,11 +525,22 @@ impl<S: ByteSource> Image<S> {
         if end > self.virtual_size() {
             return Err(Error::Invalid("read past the end of the virtual disk"));
         }
+        // The payload entries this range touches, plus the sector bitmap entries interleaved among
+        // them and some slack. A parent read for a few hundred bytes then reads a few dozen bytes of
+        // BAT instead of a full window (one read per `Parent` extent otherwise, 128 times the data).
+        let block = u64::from(self.block_size());
+        let span = if len == 0 {
+            0
+        } else {
+            (end - 1) / block - offset / block + 1
+        };
+        let entries = span + span / self.geometry().chunk_ratio() + 3;
         Ok(Plan {
             image: self,
             pos: offset,
             end,
             pending: None,
+            window: EntryWindow::for_entries(entries),
         })
     }
 
@@ -437,7 +550,22 @@ impl<S: ByteSource> Image<S> {
     /// # Errors
     ///
     /// As [`plan_read`](Self::plan_read); [`Error::Unsupported`] when an extent needs a parent that
-    /// was not opened; the parent's own errors, including a range past the parent's end.
+    /// was not opened; the parent's own errors. A range beyond the parent's virtual size (a child
+    /// larger than its parent) reads as zeros.
+    ///
+    /// ```
+    #[doc = include_str!("../docs/tiny_image.txt")]
+    /// use vhdkit::disk::{Image, OpenOptions};
+    ///
+    /// let img = Image::open(&image[..], &OpenOptions::new()).unwrap();
+    /// let mut buf = [0xFFu8; 8];
+    /// img.read_at(0, &mut buf).unwrap();
+    /// assert_eq!(&buf, b"hello\0\0\0");
+    ///
+    /// // Reading past the end of the virtual disk is an error and fills nothing.
+    /// let mut tail = [0u8; 2];
+    /// assert!(img.read_at((1 << 20) - 1, &mut tail).is_err());
+    /// ```
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
         let mut pos = offset;
         let mut rest = buf;
@@ -461,13 +589,36 @@ impl<S: ByteSource> Image<S> {
         Ok(())
     }
 
-    /// The extent for the part of the block at `pos` that ends by `end`.
-    fn next_piece(&self, pos: u64, end: u64) -> Result<Extent, Error> {
+    /// The extent for the part of the block at `pos` that ends by `end`. A parent run is cut at
+    /// the parent's virtual size: the part beyond it is a zero run, because a child may be larger
+    /// than its parent (2.6.2.4 requires only the same logical sector size) and the parent has no
+    /// bytes there. What Windows does for that range is unverified.
+    fn next_piece(&self, pos: u64, end: u64, window: &mut EntryWindow) -> Result<Extent, Error> {
+        let piece = self.raw_piece(pos, end, window)?;
+        let (Extent::Parent { len }, Some(parent)) = (piece, self.parent.as_deref()) else {
+            return Ok(piece);
+        };
+        let parent_end = parent.virtual_size();
+        Ok(if pos >= parent_end {
+            Extent::Zero { len }
+        } else {
+            // pos < parent_end, so the subtraction cannot wrap.
+            Extent::Parent {
+                len: len.min(parent_end - pos),
+            }
+        })
+    }
+
+    /// The extent for the part of the block at `pos` that ends by `end`, before the parent's size
+    /// is applied.
+    fn raw_piece(&self, pos: u64, end: u64, window: &mut EntryWindow) -> Result<Extent, Error> {
         let block_size = u64::from(self.block_size());
         let block = pos / block_size;
         let within = pos % block_size;
         let len = (block_size - within).min(end - pos);
-        let entry = self.bat.payload_entry(&self.backing, block)?;
+        let entry = self
+            .bat
+            .payload_entry_windowed(&self.backing, block, window)?;
         Ok(match entry.state {
             PayloadState::NotPresent if self.has_parent() => Extent::Parent { len },
             PayloadState::NotPresent
@@ -547,6 +698,18 @@ pub struct Plan<'a, S> {
     pos: u64,
     end: u64,
     pending: Option<Extent>,
+    window: EntryWindow,
+}
+
+impl<S> fmt::Debug for Plan<'_, S> {
+    /// Prints the cursor, the end and any pending extent; the image is not printed.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Plan")
+            .field("pos", &self.pos)
+            .field("end", &self.end)
+            .field("pending", &self.pending)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: ByteSource> Iterator for Plan<'_, S> {
@@ -557,7 +720,7 @@ impl<S: ByteSource> Iterator for Plan<'_, S> {
             if self.pos >= self.end {
                 return self.pending.take().map(Ok);
             }
-            let piece = match self.image.next_piece(self.pos, self.end) {
+            let piece = match self.image.next_piece(self.pos, self.end, &mut self.window) {
                 Ok(p) => p,
                 Err(e) => {
                     self.pos = self.end;

@@ -2,6 +2,10 @@
 //! 8-byte item is hand-built from its figure: `BlockSize` at 0, then a flags word with
 //! `LeaveBlockAllocated` in bit 0 and `HasParent` in bit 1.
 
+mod common;
+
+use common::{ImageBuilder, MB, braced, locator};
+use vhdkit::inspect::{DiskType, Limits, inspect};
 use vhdkit::meta::{
     FileParameters, MAX_VIRTUAL_DISK_SIZE, validate_block_size, validate_sector_size,
     validate_virtual_disk_size,
@@ -67,6 +71,26 @@ fn disk_size_over_64tb_rejected() {
     assert!(validate_virtual_disk_size(MIB + 512, 4096).is_err());
     assert!(validate_virtual_disk_size(MIB + 4096, 4096).is_ok());
     assert!(validate_virtual_disk_size(u64::MAX, 512).is_err());
+}
+
+#[test]
+fn leave_block_allocated_ignored_when_has_parent_is_set() {
+    // Both flag bits are read as stored...
+    let p = FileParameters::parse(&item(1 << 20, 3)).unwrap();
+    assert!(p.leave_block_allocated && p.has_parent);
+    // ...but the disk type follows HasParent alone: a fully provisioned differencing image with
+    // LeaveBlockAllocated set is still differencing, never Fixed.
+    let mut b = ImageBuilder::new(4 * MB, 1 << 20, 512).differencing(locator(&[
+        ("relative_path", r".\parent.vhdx"),
+        ("parent_linkage", &braced(common::guid(0xE1))),
+    ]));
+    b.leave_allocated = true;
+    for block in 0..4 {
+        b.present_block(block, |_| 1);
+    }
+    let r = inspect(b.build().as_slice(), Limits::default()).unwrap();
+    assert!(r.leave_block_allocated);
+    assert_eq!(r.disk_type, DiskType::Differencing);
 }
 
 #[test]

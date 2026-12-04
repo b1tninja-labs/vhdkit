@@ -8,6 +8,8 @@
 // The table is a 64 KB array by the crate's API (`parse(&[u8; 65536])`); the tests build it on the stack.
 #![allow(clippy::large_stack_arrays)]
 
+mod common;
+
 use vhdkit::crc32c::checksum;
 use vhdkit::region::{
     ENTRY_SIZE, HEADER_SIZE, Region, RegionTable, Regions, TABLE_1_OFFSET, TABLE_2_OFFSET,
@@ -147,15 +149,10 @@ fn unaligned_or_low_offset_rejected() {
             "offset {off}"
         );
     }
-    // Lengths: unaligned and zero.
-    for len in [MB + 1, 0] {
-        let b = build(&[(Guid::REGION_BAT, 2 * u64::from(MB), len, 1)]);
-        assert_eq!(
-            RegionTable::parse(&b),
-            Err(Error::Invalid("region length")),
-            "length {len}"
-        );
-    }
+    // An unaligned length (zero is a multiple of 1 MB and is accepted by `parse`; see
+    // `zero_length_optional_unknown_region_is_accepted`).
+    let b = build(&[(Guid::REGION_BAT, 2 * u64::from(MB), MB + 1, 1)]);
+    assert_eq!(RegionTable::parse(&b), Err(Error::Invalid("region length")));
     // offset + length overflowing 64 bits (offset is a multiple of 1 MB).
     let b = build(&[(Guid::REGION_BAT, u64::MAX - (u64::from(MB) - 1), MB, 1)]);
     assert_eq!(RegionTable::parse(&b), Err(Error::Invalid("region extent")));
@@ -278,6 +275,16 @@ fn second_copy_used_when_first_is_bad() {
 }
 
 #[test]
+fn entry_count_over_2047_in_both_copies_is_corrupt_not_a_limit() {
+    // 2.2.3.1: EntryCount "MUST be less than or equal to 2,047", so a larger count is an invalid
+    // table, and a file whose two copies are both invalid has no valid region table (exit 2 in the
+    // CLI), not a resource limit. `parse` still names the check as `Limit`; `read` reports Corrupt.
+    let over = build_with(2048, &[]);
+    let img = image(Some(&over), Some(&over));
+    assert_eq!(read(&img[..]), Err(Error::Corrupt("no valid region table")));
+}
+
+#[test]
 fn both_bad_or_missing_is_corrupt() {
     let a = build(&good());
     let mut bad = a;
@@ -291,4 +298,59 @@ fn both_bad_or_missing_is_corrupt() {
     let r = read(&short[..usize::try_from(TABLE_1_OFFSET).unwrap() + TABLE_SIZE]).unwrap();
     assert_eq!(r.slot, TableSlot::First);
     assert!(!r.other_valid);
+}
+
+#[test]
+fn zero_length_optional_unknown_region_is_accepted() {
+    // 2.2.3.2: Length "MUST be a multiple of 1 MB" and nothing says non-zero; 0 satisfies it.
+    // The entry is an unknown GUID with Required = 0, at a valid offset, in both table copies.
+    let mut e = good();
+    e.push((unknown(9), 8 * u64::from(MB), 0, 0));
+    let t = RegionTable::parse(&build(&e)).unwrap();
+    assert_eq!(t.entries.len(), 3);
+    assert!(t.resolve(None).is_ok());
+    // An empty region inside another region overlaps nothing.
+    let mut e = good();
+    e.push((unknown(9), 3 * u64::from(MB), 0, 0));
+    assert!(
+        RegionTable::parse(&build(&e))
+            .unwrap()
+            .resolve(None)
+            .is_ok()
+    );
+    // And a whole image opens with it in both copies.
+    let b = common::ImageBuilder::new(4 * common::MB, MB, 512);
+    let mut img = b.build();
+    for at in [TABLE_1_OFFSET, TABLE_2_OFFSET] {
+        let at = usize::try_from(at).unwrap();
+        let t = &mut img[at..at + TABLE_SIZE];
+        t[8..12].copy_from_slice(&3u32.to_le_bytes());
+        let e = HEADER_SIZE + 2 * ENTRY_SIZE;
+        t[e..e + 16].copy_from_slice(unknown(9).as_bytes());
+        t[e + 16..e + 24].copy_from_slice(&(100 * u64::from(MB)).to_le_bytes());
+        t[e + 24..e + 32].fill(0); // Length 0, Required 0
+        t[4..8].fill(0);
+        let crc = checksum(t);
+        t[4..8].copy_from_slice(&crc.to_le_bytes());
+    }
+    let image = vhdkit::disk::Image::open(&img[..], &vhdkit::disk::OpenOptions::new());
+    assert!(image.is_ok(), "{:?}", image.err());
+}
+
+#[test]
+fn zero_length_known_or_required_region_is_refused() {
+    // A known region (BAT or metadata) cannot be empty.
+    for (bat_len, meta_len) in [(0, MB), (2 * MB, 0)] {
+        let e = vec![
+            (Guid::REGION_BAT, 2 * u64::from(MB), bat_len, 1),
+            (Guid::REGION_METADATA, 4 * u64::from(MB), meta_len, 1),
+        ];
+        let t = RegionTable::parse(&build(&e)).unwrap();
+        assert_eq!(t.resolve(None), Err(Error::Invalid("region length")));
+    }
+    // An unknown region with Required = 1 stays unsupported, whatever its length.
+    let mut e = good();
+    e.push((unknown(9), 8 * u64::from(MB), 0, 1));
+    let t = RegionTable::parse(&build(&e)).unwrap();
+    assert_eq!(t.resolve(None), Err(Error::Unsupported("required region")));
 }

@@ -32,7 +32,7 @@ mod common;
 
 use common::{
     ImageBuilder, MB, PathOpener, STATE_FULLY_PRESENT, STATE_PARTIALLY_PRESENT, braced, guid,
-    locator,
+    locator, windows_locator,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use vhdkit::disk::{Extent, Image, OpenOptions};
@@ -247,7 +247,7 @@ fn fill_runs(rng: &mut Rng, bits: &mut [u8], first: u64, count: u64) {
     }
 }
 
-fn make_case(rng: &mut Rng, pools: &[Vec<u8>], cov: &mut Cov) -> Case {
+fn make_case(rng: &mut Rng, pools: &[Vec<u8>], cov: &mut Cov, win: bool) -> Case {
     let lss: u64 = if rng.chance(1, 2) { 512 } else { 4096 };
     let chunk = SECTORS_PER_BITMAP * lss;
     let depth = rng.range(1, 3) as usize;
@@ -272,15 +272,33 @@ fn make_case(rng: &mut Rng, pools: &[Vec<u8>], cov: &mut Cov) -> Case {
         *cov.bs.entry(bs).or_default() += 1;
         let diff = i + 1 < depth;
         let mut b = ImageBuilder::new(disk, bs as u32, lss as u32);
-        if diff {
+        if win {
+            b = b.windows_layout();
+        }
+        if diff && win {
+            // Windows: every child carries its parent's Virtual Disk ID and DataWriteGuid, so the
+            // linkage names the one DataWriteGuid of the chain; only FileWriteGuid differs.
+            let absolute = format!(r"D:\vms\{}", NAMES[i]);
+            let volume = format!(
+                r"\\?\Volume{{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}}\vms\{}",
+                NAMES[i]
+            );
+            b = b.differencing(windows_locator(guid(0x20), &absolute, NAMES[i], &volume));
+        } else if diff {
             b = b.differencing(locator(&[
                 ("parent_linkage", &braced(guid(0x20 + i as u8 + 1))),
                 ("relative_path", NAMES[i]),
             ]));
         }
-        b.data_write = guid(0x20 + i as u8);
-        b.disk_id = guid(0x40 + i as u8);
-        b.file_write = b.disk_id;
+        if win {
+            b.data_write = guid(0x20);
+            b.disk_id = guid(0x40);
+            b.file_write = guid(0x50 + i as u8);
+        } else {
+            b.data_write = guid(0x20 + i as u8);
+            b.disk_id = guid(0x40 + i as u8);
+            b.file_write = b.disk_id;
+        }
         let decoy = b.alloc(&vec![0xAA; bs as usize]);
         let mut hot = BTreeSet::new();
         for &(a, e) in &windows {
@@ -455,6 +473,18 @@ fn check_plan(case: &Case, image: &Image<&[u8]>, level: usize, off: u64, len: u6
 
 #[test]
 fn reads_and_plans_match_the_spec_model() {
+    run_model(false);
+}
+
+/// The same 45 cases over images shaped like Windows writes them (`ImageBuilder::windows_layout`):
+/// log at 1 MiB, metadata at 2 MiB, BAT at 3 MiB, packed items and locator, and every file of the
+/// chain sharing one Virtual Disk ID and `DataWriteGuid` with a distinct `FileWriteGuid`.
+#[test]
+fn reads_and_plans_match_the_spec_model_over_windows_layout_chains() {
+    run_model(true);
+}
+
+fn run_model(windows: bool) {
     let mut prng = Rng(0x9E37_79B9_7F4A_7C15);
     let pools: Vec<Vec<u8>> = (0..6)
         .map(|_| {
@@ -468,7 +498,7 @@ fn reads_and_plans_match_the_spec_model() {
         let mut rng =
             Rng(0xD1B5_4A32_D192_ED03 ^ (case_no + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         rng.next();
-        let case = make_case(&mut rng, &pools, &mut cov);
+        let case = make_case(&mut rng, &pools, &mut cov, windows);
         let mut files: Vec<(&'static str, &[u8])> = Vec::new();
         for (i, img) in case.imgs.iter().enumerate().skip(1) {
             files.push((NAMES[i - 1], img.as_slice()));

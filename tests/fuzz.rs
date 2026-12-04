@@ -26,6 +26,7 @@
 //! The only randomness is the xorshift generator below, seeded with a fixed constant per test, so a
 //! failure reproduces from the seed and iteration number printed by the panic hook.
 #![allow(
+    clippy::many_single_char_names,
     clippy::cast_possible_truncation,
     clippy::unreadable_literal,
     clippy::doc_markdown,
@@ -42,7 +43,9 @@ use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::time::{Duration, Instant};
 
-use common::{ImageBuilder, MB, STATE_ZERO, braced, locator};
+use common::{
+    ImageBuilder, MB, STATE_ZERO, WIN_SEQ, braced, locator, windows_locator, windows_log,
+};
 use vhdkit::crc32c::checksum;
 use vhdkit::disk::{DEFAULT_MAX_CHAIN_DEPTH, Image, OpenOptions, ParentOpener};
 use vhdkit::inspect::{Limits, inspect};
@@ -172,6 +175,11 @@ struct Seed {
     bitmap: usize,
     metadata: usize,
     locator: Option<usize>,
+    /// The Windows layout (`ImageBuilder::windows_layout`): enables the layout-specific kinds.
+    win: bool,
+    /// Offset of the stale copy of the last metadata-table entry, and the table's entry count.
+    stale: usize,
+    items: usize,
 }
 
 fn seed_of(name: &'static str, b: &ImageBuilder, has_locator: bool, log_off: Option<u64>) -> Seed {
@@ -280,6 +288,9 @@ fn seed_of(name: &'static str, b: &ImageBuilder, has_locator: bool, log_off: Opt
         bitmap,
         metadata: m,
         locator: has_locator.then(|| item(5)),
+        win: false,
+        stale: 0,
+        items,
     }
 }
 
@@ -339,6 +350,132 @@ fn logged() -> Seed {
     seed_of("logged", &b, false, Some(at))
 }
 
+/// A Windows-layout seed: the generic fields (headers, tables, BAT, log) from `seed_of`, with the
+/// metadata items re-pointed at their packed offsets, the stale table entry and the packed locator.
+fn win_seed(name: &'static str, b: &ImageBuilder, has_locator: bool) -> Seed {
+    let mut s = seed_of(name, b, has_locator, Some(MB));
+    let m = s.metadata;
+    let junk = m + 65536..m + 65536 + 4096 * 6;
+    s.fields.retain(|f| !junk.contains(&f.0));
+    s.hot.retain(|f| !junk.contains(&f.0));
+    // Packed items: 8, 8, 4, 4, 16 bytes from 0x10000, the locator at 0x10028.
+    for (at, w) in [(0, 4), (4, 4), (8, 8), (16, 4), (20, 4), (24, 8)] {
+        s.fields.push((m + 0x10000 + at, w));
+    }
+    s.hot.push((m + 0x10000, 0x28));
+    let stale = m + 32 + 32 * s.items;
+    for (at, w) in [(0, 8), (8, 8), (16, 4), (20, 4), (24, 4)] {
+        s.fields.push((stale + at, w));
+    }
+    s.entries.push((stale, 32));
+    s.stale = stale;
+    if has_locator {
+        let l = m + 0x10028;
+        for (at, w) in [(16, 2), (18, 2)] {
+            s.fields.push((l + at, w));
+        }
+        for i in 0..5 {
+            let e = l + 20 + 12 * i;
+            for (at, w) in [(0, 4), (4, 4), (8, 2), (10, 2)] {
+                s.fields.push((e + at, w));
+            }
+        }
+        s.hot.push((l, 0x100));
+        s.locator = Some(l);
+    }
+    // The second log entry (header, descriptors at +4096) and its data sector at +8192.
+    let l = usize::try_from(MB).unwrap();
+    for (at, w) in [
+        (4096, 4),
+        (4100, 4),
+        (4104, 4),
+        (4108, 4),
+        (4112, 8),
+        (4120, 4),
+        (4128, 8),
+        (4144, 8),
+        (4152, 8),
+        (4160, 4),
+        (4168, 8),
+        (4176, 8),
+        (4184, 8),
+        (4192, 4),
+        (4200, 8),
+        (4208, 8),
+        (8192, 4),
+        (8196, 4),
+        (12284, 4),
+    ] {
+        s.fields.push((l + at, w));
+    }
+    s.hot.push((l + 4096, 64 + 32 * 16));
+    s.hot.push((l + 8192, 32));
+    s.win = true;
+    s
+}
+
+fn win_builder() -> ImageBuilder {
+    ImageBuilder::new(4 * MB, 1 << 20, 512).windows_layout()
+}
+
+/// A Windows dynamic image with present blocks and the reserved foreign log (zero `LogGuid`).
+fn win_dynamic() -> Seed {
+    let mut b = win_builder();
+    b.present_block(0, |i| (i % 251) as u8);
+    b.set_payload(1, STATE_ZERO, 0);
+    b.present_block(2, |i| (i >> 3) as u8);
+    win_seed("win-dynamic", &b, false)
+}
+
+/// A Windows image whose header names the log's GUID, so replay runs.
+fn win_logged() -> Seed {
+    let g = common::guid(0x5E);
+    let sector = [0xCDu8; 4096];
+    let mut probe = win_builder();
+    let m0 = probe.present_block(0, |_| 0x55);
+    let mut b = win_builder().with_windows_log(windows_log(g, WIN_SEQ, m0 * MB, &sector));
+    assert_eq!(b.present_block(0, |_| 0x55), m0);
+    b.present_block(2, |i| (i >> 3) as u8);
+    b.log_guid = g;
+    win_seed("win-logged", &b, false)
+}
+
+const WIN_ABSOLUTE: &str = r"D:\vms\parent.vhdx";
+const WIN_RELATIVE: &str = r".\parent.vhdx";
+const WIN_VOLUME: &str = r"\\?\Volume{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}\vms\parent.vhdx";
+
+fn win_parent_builder() -> ImageBuilder {
+    let mut p = win_builder();
+    p.present_block(0, |_| 0x55);
+    p.present_block(1, |_| 0x66);
+    p.present_block(2, |_| 0x77);
+    p
+}
+
+fn win_parent() -> Seed {
+    win_seed("win-parent", &win_parent_builder(), false)
+}
+
+/// A Windows differencing child of `win_parent`: the same Virtual Disk ID and `DataWriteGuid`, a
+/// different `FileWriteGuid`, a packed Windows locator.
+fn win_child() -> Seed {
+    let p = win_parent_builder();
+    let mut c = win_builder().differencing(windows_locator(
+        p.data_write,
+        WIN_ABSOLUTE,
+        WIN_RELATIVE,
+        WIN_VOLUME,
+    ));
+    c.disk_id = p.disk_id;
+    c.data_write = p.data_write;
+    c.file_write = common::guid(0xC3);
+    let m = c.present_block(1, |i| i as u8);
+    c.set_payload(1, common::STATE_PARTIALLY_PRESENT, m);
+    c.set_bitmap(0, &[0xF0, 0x0F]);
+    c.present_block(3, |i| (i >> 2) as u8);
+    win_seed("win-child", &c, true)
+}
+
 fn put(img: &mut [u8], at: usize, width: usize, v: u64) {
     if at.checked_add(width).is_some_and(|e| e <= img.len()) {
         img[at..at + width].copy_from_slice(&v.to_le_bytes()[..width]);
@@ -373,6 +510,17 @@ fn reseal_all(img: &mut [u8], log_off: Option<usize>) {
         if len >= 64 && len % 4096 == 0 && len <= 1 << 20 {
             reseal(img, off, len);
         }
+    }
+}
+
+/// Re-seal the log entry at `off` when its length field is plausible.
+fn reseal_entry(img: &mut [u8], off: usize) {
+    let Some(len) = off.checked_add(12).and_then(|e| img.get(off + 8..e)) else {
+        return;
+    };
+    let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+    if len >= 64 && len % 4096 == 0 && len <= 1 << 20 {
+        reseal(img, off, len);
     }
 }
 
@@ -503,7 +651,89 @@ fn mutate_extra(rng: &mut Rng, seed: &Seed, img: &mut Vec<u8>, notes: &mut Vec<S
     reseal_now
 }
 
+/// The kinds specific to the Windows layout: the stale trailing metadata-table entry corrupted, bits
+/// flipped in the reserved log's entries (foreign under a zero `LogGuid`), and the BAT-first region
+/// table order swapped. Returns whether the headers, tables and log must be re-sealed.
+fn mutate_windows(rng: &mut Rng, seed: &Seed, img: &mut [u8], notes: &mut Vec<String>) -> bool {
+    match rng.below(3) {
+        0 => {
+            let at = seed.stale;
+            match rng.below(5) {
+                0 => {
+                    let (i, bit) = (rng.below(32), 1u8 << rng.below(8));
+                    notes.push(format!("stale entry flip @{:#x} ^ {bit:#x}", at + i));
+                    if let Some(b) = img.get_mut(at + i) {
+                        *b ^= bit;
+                    }
+                }
+                1 => {
+                    let (k, w) = [(16, 4), (20, 4), (24, 4), (0, 8), (8, 8)][rng.below(5)];
+                    let v = boundary(rng, w, img.len() as u64);
+                    notes.push(format!("stale entry put{} @{:#x} = {v:#x}", w * 8, at + k));
+                    put(img, at + k, w, v);
+                }
+                2 => {
+                    // The stale entry becomes live: EntryCount covers it (a duplicate item).
+                    let n = seed.items as u64 + 1 + rng.below(2) as u64;
+                    notes.push(format!("metadata entry count {n} over the stale entry"));
+                    put(img, seed.metadata + 10, 2, n);
+                }
+                3 => {
+                    notes.push("zero the stale entry".into());
+                    if let Some(e) = img.get_mut(at..at + 32) {
+                        e.fill(0);
+                    }
+                }
+                _ => {
+                    let from = seed.metadata + 32 + 32 * rng.below(seed.items);
+                    notes.push(format!("copy entry @{from:#x} over the stale entry"));
+                    if from + 32 <= img.len() && at + 32 <= img.len() {
+                        img.copy_within(from..from + 32, at);
+                    }
+                }
+            }
+            false
+        }
+        1 => {
+            let l = seed.log_off.unwrap_or(1 << 20);
+            for _ in 0..=rng.below(3) {
+                // The two entries sit in the first 12 KiB; the rest of the region is zeros.
+                let at = l + if rng.chance(9, 10) {
+                    rng.below(12288)
+                } else {
+                    rng.below(1 << 20)
+                };
+                let bit = 1u8 << rng.below(8);
+                notes.push(format!("log flip @{at:#x} ^ {bit:#x}"));
+                if let Some(b) = img.get_mut(at) {
+                    *b ^= bit;
+                }
+            }
+            rng.chance(1, 2)
+        }
+        _ => {
+            let which = rng.below(3);
+            notes.push(format!("swap region-table entries (tables {which})"));
+            for (k, t) in [196608usize, 262144].into_iter().enumerate() {
+                if which == 2 || which == k {
+                    for i in 0..32 {
+                        img.swap(t + 16 + i, t + 48 + i);
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
 fn mutate_with(rng: &mut Rng, seed: &Seed, notes: &mut Vec<String>, ext: bool) -> Vec<u8> {
+    mutate_core(rng, seed, notes, ext)
+}
+
+/// The shared body. The Windows-layout kinds run only for a `win` seed, after the extra kinds and
+/// before the reseal, and draw nothing from the generator otherwise, so the stream of every other
+/// seed is what it was before they existed.
+fn mutate_core(rng: &mut Rng, seed: &Seed, notes: &mut Vec<String>, ext: bool) -> Vec<u8> {
     let mut img = seed.img.clone();
     let size = img.len() as u64;
     let mut truncate = None;
@@ -554,9 +784,20 @@ fn mutate_with(rng: &mut Rng, seed: &Seed, notes: &mut Vec<String>, ext: bool) -
             force |= mutate_extra(rng, seed, &mut img, notes);
         }
     }
+    if seed.win {
+        for _ in 0..rng.below(3) {
+            force |= mutate_windows(rng, seed, &mut img, notes);
+        }
+    }
     if rng.chance(7, 10) || force {
         notes.push("reseal".into());
         reseal_all(&mut img, seed.log_off);
+        if seed.win {
+            // The second Windows log entry (the one with the descriptors) sits at +4096.
+            if let Some(l) = seed.log_off {
+                reseal_entry(&mut img, l + 4096);
+            }
+        }
     }
     if let Some(t) = truncate {
         img.truncate(t);
@@ -827,6 +1068,108 @@ fn fuzz_chain_with_the_same_a_pristine_or_a_mutated_parent() {
         peak.opened.get(),
         peak.peak.get()
     );
+}
+
+const WIN_ITERATIONS: usize = 250;
+
+#[test]
+fn fuzz_windows_layout_images() {
+    for (seed, base) in [
+        (win_dynamic(), 0x5851_F42D_4C95_7F2D),
+        (win_logged(), 0x1405_7B7E_F767_814F),
+        (win_child(), 0x2545_F491_4F6C_DD1D),
+    ] {
+        // Every default and extra kind, plus the three Windows kinds.
+        run_single(&seed, base, WIN_ITERATIONS, true);
+    }
+}
+
+#[test]
+fn fuzz_windows_layout_chain() {
+    let child = win_child();
+    let parent = win_parent();
+    {
+        let total = Cell::new(0);
+        let mut opener = FixedOpener {
+            bytes: &parent.img,
+            total: &total,
+            calls: 0,
+        };
+        let src = Count {
+            bytes: &child.img,
+            total: &total,
+        };
+        let image = Image::open_chain(src, &OpenOptions::new(), &mut opener).expect("chain");
+        let mut buf = [0u8; 4];
+        image.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, [0x55; 4]);
+        assert_ne!(
+            image.file_write_guid(),
+            image.parent().unwrap().file_write_guid()
+        );
+    }
+    let rng_seed = offset_seed(0x3C6E_F372_FE94_F82B, seed_offset());
+    let mut rng = Rng::new(rng_seed);
+    let peak = Stats::default();
+    let iterations = WIN_ITERATIONS * iters_multiplier();
+    for iter in 0..iterations {
+        let mut notes = Vec::new();
+        let c = mutate_with(&mut rng, &child, &mut notes, true);
+        let mode = rng.below(4);
+        let p = if mode == 2 {
+            notes.push("parent mutated".into());
+            mutate_with(&mut rng, &parent, &mut notes, true)
+        } else {
+            Vec::new()
+        };
+        if only_iteration().is_some_and(|o| o != iter) {
+            continue;
+        }
+        guarded("win-chain", rng_seed, iter, &notes, || match mode {
+            0 | 3 => drive_chain(&c, &parent.img, iter, &peak),
+            1 => drive_chain(&c, &c, iter, &peak),
+            _ => drive_chain(&c, &p, iter, &peak),
+        });
+    }
+    eprintln!(
+        "win-chain: {iterations} iterations, {} opened, peak {} bytes requested in one case",
+        peak.opened.get(),
+        peak.peak.get()
+    );
+}
+
+#[test]
+fn fuzz_windows_generator_is_deterministic_and_reaches_its_kinds() {
+    let seed = win_logged();
+    let run = |s| {
+        let mut rng = Rng::new(s);
+        let mut notes = Vec::new();
+        let img = mutate_with(&mut rng, &seed, &mut notes, true);
+        (img, notes)
+    };
+    assert_eq!(run(9), run(9));
+    let mut rng = Rng::new(77);
+    let mut hit = [false; 3];
+    for _ in 0..400 {
+        let mut notes = Vec::new();
+        mutate_with(&mut rng, &seed, &mut notes, true);
+        for n in &notes {
+            hit[0] |= n.contains("stale entry");
+            hit[1] |= n.starts_with("log flip");
+            hit[2] |= n.starts_with("swap region-table");
+        }
+    }
+    assert_eq!(hit, [true; 3]);
+    // The pristine seeds are what the builder wrote: the stale entry is where the seed thinks.
+    for s in [win_dynamic(), win_logged(), win_child()] {
+        assert_eq!(s.stale, s.metadata + 32 + 32 * s.items);
+        assert_eq!(
+            &s.img[s.stale..s.stale + 32],
+            &s.img[s.stale - 32..s.stale],
+            "{}",
+            s.name
+        );
+    }
 }
 
 #[test]

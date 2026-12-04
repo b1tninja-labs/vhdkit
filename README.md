@@ -36,8 +36,8 @@ Closed on 2026-12-03: `vhdx.guid` (byte order confirmed on seven real images, `d
 Not done (`[open]`):
 
 - `vhdx.consumer`: no consumer (`winhive`, `authroots`) has read a hive through this crate from a real image.
-- `vhd.footer`, `vhd.dynamic`, `vhd.diff`: legacy VHD is not built and is blocked on the specification, which is not in
-  the corpus (owner decision D2).
+- `vhd.footer`, `vhd.dynamic`, `vhd.diff`: legacy VHD is out of scope (owner decision D2, 2026-12-04). The rows stay
+  in the matrix as markers; a VHD parent is refused.
 
 Open owner decisions (D2 to D9 in `ROADMAP.md`) include which region table copy wins when only one is valid (D8; the
 first valid copy is used) and the default caps (D6).

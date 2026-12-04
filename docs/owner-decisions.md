@@ -36,7 +36,7 @@ Steps (any one real file written by a tool that is not this crate):
 4. Optional cross-check: `vhdkit-cli inspect C:\temp\t.vhdx`. If it opens and reports 64 MB, the constants are
    right (the open cannot succeed otherwise).
 
-**2. Legacy VHD spec is absent (D2).** What: the VHD specification is not in `D:\reference`; `vhd.*` rows are blocked
+**2. Legacy VHD spec is absent (D2). DECIDED 2026-12-04: legacy VHD is out; nothing to do.** Original text follows. What: the VHD specification is not in `D:\reference`; `vhd.*` rows are blocked
 (`ROADMAP.md:73`, `docs/sources.md:26`). Options: supply the document and keep VHD as a second milestone; or drop VHD.
 Recommended: supply it only when you want VHD parents; until then VHDX only. Cost: none to wait; a VHD parent in a
 chain is refused meanwhile.

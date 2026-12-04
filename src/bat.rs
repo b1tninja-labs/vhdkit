@@ -500,10 +500,15 @@ impl Bat {
     /// unless the image is differencing (2.5.1.2); a present block needs a non-zero offset after the
     /// header section with the whole 1 MB inside the file.
     ///
+    /// This is meaningful for differencing images. In a fixed or dynamic image every bitmap entry
+    /// must be not present (2.5.1.2) and the required table ends at the last payload entry (2.5), so
+    /// the entry of a last, partial chunk may lie past [`Bat::total_entries`]; it is then refused
+    /// rather than read from outside the table the geometry requires.
+    ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for any violation or a chunk past the last, else as
-    /// [`ByteSource::read_at`].
+    /// [`Error::Invalid`] for any violation, a chunk past the last, or (fixed or dynamic image) an
+    /// entry past the last payload entry, else as [`ByteSource::read_at`].
     pub fn bitmap_entry<S: ByteSource + ?Sized>(
         &self,
         source: &S,
@@ -513,6 +518,11 @@ impl Bat {
             .geometry
             .bitmap_entry_index(chunk)
             .ok_or(Error::Invalid("sector bitmap block index"))?;
+        if !self.differencing && index >= self.total_entries() {
+            return Err(Error::Invalid(
+                "sector bitmap entry past the last payload entry of a fixed or dynamic image",
+            ));
+        }
         let entry = self.raw_entry(source, index, None)?;
         let state = SectorBitmapState::from_raw(entry.state)?;
         let file_offset = if state == SectorBitmapState::Present {

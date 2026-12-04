@@ -31,6 +31,7 @@ fn reports_the_geometry_and_identity() {
     let mut b = ImageBuilder::new(8 * MB, 2 << 20, 4096);
     b.pss = 4096;
     b.disk_id = common::guid(0xA1);
+    b.file_write = b.disk_id;
     b.data_write = common::guid(0xA2);
     b.file_write = common::guid(0xA3);
     let img = b.build();

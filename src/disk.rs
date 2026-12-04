@@ -313,7 +313,7 @@ impl<S: ByteSource> Image<S> {
     /// For each differencing file the locator's candidates go to the opener; the parent it returns
     /// is opened, its header `DataWriteGuid` must match the recorded linkage (2.6.2.6.3), and its
     /// logical sector size must equal the child's. The walk is iterative. Each file enters a
-    /// [`ChainGuard`] under its **Virtual Disk ID**, so a file that names itself, or a cycle through
+    /// [`ChainGuard`] under its header **FileWriteGuid** (not its Virtual Disk ID: Windows gives a differencing child the same Virtual Disk ID and `DataWriteGuid` as its parent), so a file that names itself, or a cycle through
     /// several files, is an error, as is a chain deeper than `max_chain_depth`.
     ///
     /// # Errors
@@ -351,7 +351,7 @@ impl<S: ByteSource> Image<S> {
         let mut spent = 0u64;
         let first = Self::open(source, &Self::within_budget(options, spent))?;
         spent = spent.saturating_add(first.overlay_charged());
-        guard.enter(first.virtual_disk_id())?;
+        guard.enter(first.file_write_guid())?;
         let mut chain = alloc::vec![first];
         while let Some((vp, sector)) = chain.last().and_then(|child| {
             child
@@ -370,7 +370,7 @@ impl<S: ByteSource> Image<S> {
             if parent.logical_sector_size() != sector {
                 return Err(Error::Invalid("parent logical sector size differs"));
             }
-            guard.enter(parent.virtual_disk_id())?;
+            guard.enter(parent.file_write_guid())?;
             chain.push(parent);
         }
         let mut next: Option<Box<Self>> = None;

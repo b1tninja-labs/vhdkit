@@ -158,12 +158,33 @@ fn mixed_block_splits_into_file_and_parent_extents() {
 }
 
 #[test]
+fn a_child_that_shares_its_parents_disk_and_data_write_ids_is_not_a_loop() {
+    // Found on files written by Windows (`New-VHD -Differencing`): the child carries the same
+    // Virtual Disk ID and header DataWriteGuid as its parent, and only the FileWriteGuid differs.
+    // The loop guard must not read that as a cycle.
+    let mut parent = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    parent.disk_id = common::guid(0x51);
+    parent.data_write = common::guid(0x52);
+    parent.file_write = common::guid(0x53);
+    let parent_img = parent.build();
+    let mut c = child(common::guid(0x52));
+    c.disk_id = common::guid(0x51);
+    c.data_write = common::guid(0x52);
+    c.file_write = common::guid(0x54);
+    let child_img = c.build();
+    let mut opener = PathOpener::new(vec![("parent.vhdx", parent_img.as_slice())]);
+    let image = Image::open_chain(child_img.as_slice(), &OpenOptions::new(), &mut opener).unwrap();
+    assert!(image.parent().is_some());
+}
+
+#[test]
 fn sector_size_mismatch_rejected() {
     // The parent has 4096-byte sectors, the child 512 (2.6.2.4: a differencing disk and its parent
     // must agree on the logical sector size).
     let mut parent = ImageBuilder::new(4 * MB, 1 << 20, 4096);
     parent.data_write = common::guid(0x20);
     parent.disk_id = common::guid(0x21);
+    parent.file_write = parent.disk_id;
     let parent_img = parent.build();
     let child_img = child(common::guid(0x20)).build();
     let mut opener = PathOpener::new(vec![("parent.vhdx", parent_img.as_slice())]);
@@ -176,6 +197,7 @@ fn sector_size_mismatch_rejected() {
     let mut parent = ImageBuilder::new(4 * MB, 1 << 20, 512);
     parent.data_write = common::guid(0x20);
     parent.disk_id = common::guid(0x21);
+    parent.file_write = parent.disk_id;
     let parent_img = parent.build();
     let mut opener = PathOpener::new(vec![("parent.vhdx", parent_img.as_slice())]);
     assert!(Image::open_chain(child_img.as_slice(), &OpenOptions::new(), &mut opener).is_ok());
@@ -187,6 +209,7 @@ fn chain_reads_serve_parent_extents_from_the_parent() {
     let mut parent = ImageBuilder::new(4 * MB, 1 << 20, 512);
     parent.data_write = common::guid(0x20);
     parent.disk_id = common::guid(0x21);
+    parent.file_write = parent.disk_id;
     parent.present_block(0, |i| (i % 13) as u8 + 1);
     parent.present_block(1, |i| (i % 17) as u8 + 1);
     let parent_img = parent.build();
@@ -248,6 +271,7 @@ fn chain_overlay_budget_is_summed_over_the_chain() {
     let mut parent = ImageBuilder::new(4 * MB, 1 << 20, 512);
     parent.data_write = common::guid(0x20);
     parent.disk_id = common::guid(0x21);
+    parent.file_write = parent.disk_id;
     let parent_img = logged(parent);
     let child_img = logged(child(common::guid(0x20)));
     let one = 4096 + vhdkit::log::WRITE_OVERHEAD;
@@ -271,6 +295,7 @@ fn short_parent_chain() -> (Vec<u8>, Vec<u8>) {
     let mut parent = ImageBuilder::new(2 * MB, 1 << 20, 512);
     parent.data_write = common::guid(0x30);
     parent.disk_id = common::guid(0x31);
+    parent.file_write = parent.disk_id;
     parent.present_block(0, |i| (i % 13) as u8 + 1);
     parent.present_block(1, |i| (i % 17) as u8 + 1);
     (parent.build(), child(common::guid(0x30)).build())

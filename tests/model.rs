@@ -280,6 +280,7 @@ fn make_case(rng: &mut Rng, pools: &[Vec<u8>], cov: &mut Cov) -> Case {
         }
         b.data_write = guid(0x20 + i as u8);
         b.disk_id = guid(0x40 + i as u8);
+        b.file_write = b.disk_id;
         let decoy = b.alloc(&vec![0xAA; bs as usize]);
         let mut hot = BTreeSet::new();
         for &(a, e) in &windows {

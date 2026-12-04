@@ -320,6 +320,7 @@ fn parent_seed() -> Seed {
     let mut b = ImageBuilder::new(4 * MB, 1 << 20, 512);
     b.data_write = common::guid(7);
     b.disk_id = common::guid(0xE1);
+    b.file_write = b.disk_id;
     b.present_block(0, |_| 0x55);
     b.present_block(1, |_| 0x66);
     b.present_block(2, |_| 0x77);

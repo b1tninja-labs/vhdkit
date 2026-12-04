@@ -405,6 +405,7 @@ mod chain {
         }
         b.data_write = common::guid(data_write);
         b.disk_id = common::guid(disk_id);
+        b.file_write = b.disk_id;
         b.build()
     }
 

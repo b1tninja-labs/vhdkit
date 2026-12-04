@@ -245,8 +245,8 @@ All images are **derived**, built by the test builders from R1 to R6, R8 and R12
   present block splits at sector granularity and a range starting inside a sector keeps its byte alignment.
 - A log that needs replay is refused with `Unsupported` unless replay is requested; replay is in memory and the source
   is never written (a test compares the image bytes before and after).
-- Chain: iterative, identity fed to `ChainGuard` is each file's Virtual Disk ID (which also catches two copies of one
-  file); a parent not found is `Invalid`; a parent shorter than its child fails at read time with the parent's range
+- Chain: iterative, identity fed to `ChainGuard` is each file's header FileWriteGuid (which also catches two copies of one
+  file; it was the Virtual Disk ID until 2026-12-04, see "Windows-written images"); a parent not found is `Invalid`; a parent shorter than its child fails at read time with the parent's range
   error (open question: zeros or error). `Image::open` does not run `validate_bat` (one read per entry); callers ask.
 - Defaults for the owner (D6): chain depth 64, file length 2^50, `inspect` budget 8 MiB read and 4,096 entries scanned.
 - Bug found by the reader and fixed in `Bat::validate_all`: the last chunk of a differencing BAT is padded with entries
@@ -297,3 +297,25 @@ sectors; the Docker disk reports a 1 TiB virtual size), and reported a pending l
 without failing. What this does not cover: a differencing image (none was found, so `parent_linkage` matching and
 the locator path rules are still tested on derived images only), a fixed image, and images written by Hyper-V
 itself. The disk-identifying GUIDs (Virtual Disk ID, write GUIDs) were not recorded.
+
+## Windows-written images (2026-12-04)
+
+Nine VHDX files were made with the Hyper-V cmdlet `New-VHD` on this Windows 11 machine (no elevation needed) and
+read by `vhdkit-cli inspect` and by the library: dynamic (32 MiB blocks), fixed, 4096-byte logical sectors, 512
+logical with 4096 physical, 1 MiB blocks, 256 MiB blocks, a 2 TiB dynamic disk, a differencing child and a
+differencing grandchild. All opened; the disk types, block sizes, sector sizes and virtual sizes were as requested.
+The parent locator written by Windows holds the keys `parent_linkage`, `absolute_win32_path`, `relative_path`,
+`volume_path` and `parent_linkage2` (the last all zero), and `parent_linkage` equals the parent's header
+`DataWriteGuid`, as 2.6.2.6.3 says.
+
+**Defect found.** Windows gives a differencing child the same Virtual Disk ID and the same header `DataWriteGuid` as its
+parent (checked in the file bytes: the GUID appears in both headers, in the Virtual Disk ID metadata item and in the
+parent locator of the child). Only the header `FileWriteGuid` differs. `open_chain` fed the Virtual Disk ID to
+`ChainGuard`, so every genuine Windows differencing chain failed with `Corrupt("parent chain loop")`. It now feeds the
+`FileWriteGuid`; `diff::a_child_that_shares_its_parents_disk_and_data_write_ids_is_not_a_loop` fails with the old
+identity. Every test image builder now sets a distinct `file_write` per file. This also means the Virtual Disk ID is
+no identity of a file, only of the disk.
+
+`tests/real_images.rs` opens every `.vhdx` in the directory named by `VHDKIT_REAL_DIR` (skipped when unset; no image
+is stored in the repository, so CI does not run it) and walks the chains. Not covered: a Windows image with data
+written (mounting needs elevation), a log written by Windows, and images from the evaluation VMs.

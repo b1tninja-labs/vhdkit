@@ -1,13 +1,19 @@
 # vhdkit: a read-only reader for VHDX (and maybe VHD) virtual disks, built from the specification
 
-Status: **scaffolded 2026-12-03 at the owner's request; M0 done, M1 partly built, unsequenced.** The plan was written
+Status: **scaffolded 2026-12-03 at the owner's request; M0 to M4 built, M5 open, unsequenced.** The plan was written
 2026-12-02 as plan-only (`D:\code\AGENTS.md` says a plan directory is a document, and `PORTFOLIO.md` section 7 names
 scaffolding ahead of its wave as the failure mode); the owner's request of 2026-12-03 overrides that, as it did for
-`rdpkit`. The crate (`Cargo.toml`, `src/`, `tests/`, and the `vhdkit-cli` crate) holds the GUID, CRC-32C, file type
-identifier, header, region table, metadata, BAT, log replay, parent locator, disk (image reader and chain) and bounded
-inspect code; `ROADMAP.md` marks which rows are `[ok]`. Below, "No code exists" and the
-"reads: not yet" sentences describe the plan as written, not the repository. `ROADMAP.md` holds the obligation matrix and the owner decisions; `docs/sources.md` says
-exactly which sections were read. The project is not registered anywhere; the coordinator does that.
+`rdpkit`. The crate (`Cargo.toml`, `src/`, `tests/`) now holds the whole reader: GUID, CRC-32C, file type identifier,
+headers, region and metadata tables, BAT, the `Image` reader and extent planner, log detection and in-memory replay,
+differencing reads, the parent locator and chain, bounded `inspect`, and the hostile-input sweeps. In `ROADMAP.md` every
+row of M0 to M4 is `[ok]`. `vhdx.guid` closed on 2026-12-03 against seven real images (the specification is silent on
+the GUID byte order). `vhdx.hostile.alloc` closed the same day with a counting allocator in the separate
+`vhdkit-allocprobe` crate, since `unsafe` is forbidden in the library. M5 is `[open]`:
+`vhdx.consumer` needs an owner-supplied real image and a consumer's integration test, and the legacy `vhd.*` rows are
+blocked on a specification that is not in the corpus. Below, "No code exists" and the "reads: not yet" sentences
+describe the plan as written, not the repository. `ROADMAP.md` holds the obligation matrix and the owner decisions;
+`docs/sources.md` says exactly which sections were read. The project is not registered anywhere; the coordinator does
+that.
 
 ## The idea
 

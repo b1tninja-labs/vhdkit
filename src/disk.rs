@@ -17,7 +17,8 @@
 //!
 //! A differencing image's parents are found by a [`ParentOpener`] the caller supplies; this crate
 //! never opens a path. [`Image::open_chain`] walks the chain iteratively with a depth cap and a seen
-//! set, keyed on each file's Virtual Disk ID.
+//! set, keyed on each file's header `FileWriteGuid` (Windows gives a differencing child its parent's
+//! Virtual Disk ID).
 
 use core::fmt;
 

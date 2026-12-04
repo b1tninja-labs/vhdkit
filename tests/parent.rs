@@ -326,6 +326,21 @@ fn linkage2_accepted() {
     assert!(p.check_linkage(Guid::ZERO).is_err());
 }
 
+#[test]
+fn an_all_zero_linkage2_names_no_parent() {
+    // Windows writes `parent_linkage2` as the zero GUID on every child. It is no second linkage, so
+    // a parent whose DataWriteGuid is zero must not satisfy it.
+    let b = item(&[
+        ("parent_linkage", LINK),
+        ("parent_linkage2", "{00000000-0000-0000-0000-000000000000}"),
+        ("relative_path", "r"),
+    ]);
+    let p = ParentLocator::parse(&b).unwrap().vhdx().unwrap();
+    assert_eq!(p.linkage2, Some(Guid::ZERO));
+    assert!(p.check_linkage(guid_of_link()).is_ok());
+    assert!(p.check_linkage(Guid::ZERO).is_err());
+}
+
 // ---- vhdx.parent.chain (guard) ----
 
 fn id(n: u8) -> Guid {

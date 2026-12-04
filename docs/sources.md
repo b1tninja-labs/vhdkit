@@ -319,3 +319,28 @@ no identity of a file, only of the disk.
 `tests/real_images.rs` opens every `.vhdx` in the directory named by `VHDKIT_REAL_DIR` (skipped when unset; no image
 is stored in the repository, so CI does not run it) and walks the chains. Not covered: a Windows image with data
 written (mounting needs elevation), a log written by Windows, and images from the evaluation VMs.
+
+Audit of the nine files against the test builder and the parsers (2026-12-04, three read-only passes). No file was
+rejected or mishandled. What the real files showed, and what was done about it:
+
+- Layout: Windows reserves a 1 MiB log at 1 MiB with a zero `LogGuid` in both headers (so `log::needed` is false), then
+  metadata at 2 MiB and the BAT at 3 MiB; the region table lists the BAT first. The log is not empty: it holds
+  Windows-written entries (random 64-bit sequence numbers with non-zero high halves, an entry with no descriptors and
+  `Tail` 0, then one with 16 descriptors). Patching a copy's `LogGuid` to the entries' GUID made `log::replay` accept
+  all nine, with the replayed view equal to the file. The builder had none of this; `tests/windows_layout.rs` (a
+  separate change) now builds it.
+- Metadata: items packed contiguously from 0x10000 with no padding, table order FileParameters, VirtualDiskSize,
+  LogicalSectorSize, PhysicalSectorSize, VirtualDiskID, ParentLocator, and a stale copy of the last table entry just
+  after the table (index EntryCount). The parser reads only EntryCount entries, so it is accepted; a "table tail must be
+  zero" check would reject every Windows file.
+- Parent locator: five entries in the order `parent_linkage`, `absolute_win32_path`, `relative_path`, `volume_path`,
+  `parent_linkage2`, strings packed with no padding or trailing NUL, linkage braced and lowercase. `absolute_win32_path`
+  is a plain `D:\...` path, **not** `\?\`-prefixed as the specification says (D17, no path validation, stands).
+  `volume_path` has no drive letter. `parent_linkage2` is the all-zero GUID, which `check_linkage` now treats as "no
+  second linkage" (it used to match a parent whose `DataWriteGuid` is zero); `parent::an_all_zero_linkage2_names_no_parent`
+  fails without that.
+- `parent_linkage` equals the `DataWriteGuid` shared by a child, its parent and its grandparent, so it cannot tell them
+  apart; callers pin a parent by path and `FileWriteGuid`.
+- Not covered by any real file: allocated dynamic blocks, `PARTIALLY_PRESENT`, a present sector bitmap entry and its bit
+  order (every dynamic BAT is all zero), user metadata, a non-zero `LogGuid` written by Windows, a log that wraps, two
+  region table copies that disagree, a differencing image that holds data.

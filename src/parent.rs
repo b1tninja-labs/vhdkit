@@ -183,11 +183,14 @@ impl ParentLocator {
 /// Which path entry a [`Candidate`] came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathKind {
-    /// `relative_path`: relative to the child file, `\` separated.
+    /// `relative_path`: relative to the directory of the child file (2.6.2.6.3), `\` separated, as
+    /// `.\parent.vhdx`. It may hold `..`; a caller must confine it.
     Relative,
-    /// `volume_path`: absolute, naming the volume by GUID.
+    /// `volume_path`: absolute, `\\?\Volume{guid}\...` with no drive letter, so it only resolves on
+    /// the volume set of the machine that wrote it.
     Volume,
-    /// `absolute_win32_path`: absolute extended-length path.
+    /// `absolute_win32_path`: an absolute path. The specification says it begins with `\\?\`, but
+    /// files written by Windows hold a plain `D:\...` path; this crate does not check the prefix.
     AbsoluteWin32,
 }
 
@@ -235,7 +238,10 @@ impl VhdxParent {
     ///
     /// [`Error::Invalid`] when it matches neither.
     pub fn check_linkage(&self, parent_data_write_guid: Guid) -> Result<(), Error> {
-        if parent_data_write_guid == self.linkage || Some(parent_data_write_guid) == self.linkage2 {
+        // An all-zero `parent_linkage2` is what Windows writes when there is no second value; it
+        // names no parent, so it matches nothing (else a parent with a zero DataWriteGuid would pass).
+        let second = self.linkage2.filter(|g| !g.is_zero());
+        if parent_data_write_guid == self.linkage || Some(parent_data_write_guid) == second {
             Ok(())
         } else {
             Err(Error::Invalid(

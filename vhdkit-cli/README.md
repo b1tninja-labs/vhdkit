@@ -67,7 +67,7 @@ The message names a structure or a failure (`truncated image`, `bytes read over 
 A GUID is printed lowercase in the 8-4-4-4-12 form, with the first three fields read little-endian from the file (the
 [MS-DTYP] 2.3.4.2 packet representation). [MS-VHDX] does not state its GUID byte order (`docs/sources.md` R7), so the
 text of `virtual_disk_id`, `data_write_guid`, `file_write_guid`, `parent_linkage` and `parent_linkage2` was
-confirmed against seven real images on 2026-12-03 (`docs/sources.md`, "Real-image check"; `ROADMAP.md`, `vhdx.guid`).
+confirmed against seven real images on 2026-12-03 (and nine more on 2026-12-04) (`docs/sources.md`, "Real-image check"; `ROADMAP.md`, `vhdx.guid`).
 
 **Do not use `virtual_disk_id` or `data_write_guid` to recognise a file or to detect a loop when walking a chain
 yourself.** A differencing child written by Windows (`New-VHD -Differencing`) carries the same `virtual_disk_id` and
@@ -76,30 +76,33 @@ own chain walk does, together with a depth cap.
 
 ## Example
 
-**Derived output.** There is no real image: this file was built by the library's test builder (`tests/common`), from
-layouts recovered from the specification, with the file's GUID bytes set to a repeated byte (`0xA1`, `0xA2`, `0xA3`),
-so these particular values read the same under any byte order. The command was run on a debug build.
+**Real output.** From a file made by Windows (`New-VHD -Dynamic`, 4096-byte sectors) on 2026-12-04, release build:
 
-    $ vhdkit-cli inspect dyn.vhdx
-    {"ok":true,"disk_type":"dynamic","virtual_size":8388608,"block_size":2097152,"logical_sector_size":4096,"physical_sector_size":4096,"virtual_disk_id":"a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1","data_write_guid":"a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2","file_write_guid":"a3a3a3a3-a3a3-a3a3-a3a3-a3a3a3a3a3a3","log_pending":false,"parent_paths":[],"parent_entries":[],"parent_linkage":null,"parent_linkage2":null,"bytes_read":205392}
+    $ vhdkit-cli inspect dyn4k.vhdx
+    {"ok":true,"disk_type":"dynamic","virtual_size":67108864,"block_size":33554432,"logical_sector_size":4096,"physical_sector_size":4096,"virtual_disk_id":"a9196367-af28-4ece-ae18-f6b4e1d00143","data_write_guid":"a9196367-af28-4ece-ae18-f6b4e1d00143","file_write_guid":"a4eee666-d82c-4ef0-954a-9d69e5e92cd8","log_pending":false,"parent_paths":[],"parent_entries":[],"parent_linkage":null,"parent_linkage2":null,"bytes_read":205376}
     $ echo $?
     0
 
-A differencing image from the same builder, with a `relative_path` and a `parent_linkage` entry, gives
-`"disk_type":"differencing"`, `"parent_paths":[".\\parent.vhdx"]`,
-`"parent_entries":[{"key":"relative_path","value":".\\parent.vhdx"},{"key":"parent_linkage","value":"{77777777-7777-7777-7777-777777777777}"}]`
-and `"parent_linkage":"77777777-7777-7777-7777-777777777777"`.
+A differencing child written by Windows (`New-VHD -Differencing`) gives `"disk_type":"differencing"` and three
+`parent_paths`: the relative path (`.\dyn.vhdx`, JSON-escaped as `".\\dyn.vhdx"`), the volume path
+(`\\?\Volume{guid}\...`) and the absolute path (`D:\...\dyn.vhdx`), in that order. `parent_entries` lists the five
+entries in file order (`parent_linkage`, `absolute_win32_path`, `relative_path`, `volume_path`, `parent_linkage2`), and
+`parent_linkage2` is the all-zero GUID, which means "no second linkage". `parent_linkage` equals the parent's
+`data_write_guid`.
 
-Failures, same builder or a text file:
+### What a caller must do with the parent paths
 
-    $ vhdkit-cli inspect --max-bytes 100 dyn.vhdx
-    {"ok":false,"error":{"kind":"limit","message":"bytes read over the limit"}}      (exit 3)
-    $ vhdkit-cli inspect notes.txt
-    {"ok":false,"error":{"kind":"invalid","message":"truncated image"}}              (exit 2)
-    $ vhdkit-cli inspect missing.vhdx
-    {"ok":false,"error":{"kind":"io","message":"cannot open the file: entity not found"}}   (exit 4)
-    $ vhdkit-cli inspect
-    {"ok":false,"error":{"kind":"usage","message":"a path is required"}}             (exit 4)
+The paths are the writer's text, never opened by this tool, and they are untrusted:
+
+- `relative_path` is relative to the **directory of the child file**, not to the caller's working directory; it uses
+  `\` separators and may contain `..`. Resolve it against the child's directory and confine the result.
+- `absolute_win32_path` is a plain `D:\...` path as Windows writes it (the specification says it begins with `\\?\`;
+  Windows does not); `volume_path` names a volume by GUID with no drive letter and only resolves on the machine that
+  wrote the file. Do not strip a prefix by length.
+- On Unix a path with backslashes is one file name; convert separators deliberately.
+- `parent_linkage` is the `data_write_guid` of the whole Windows-written family (a child, its parent and its
+  grandparent share it), so it cannot tell a parent from a grandparent. Pin the parent by path and `file_write_guid`,
+  and keep a depth cap.
 
 ## Build and test
 

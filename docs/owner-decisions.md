@@ -127,6 +127,12 @@ initialised ring from a populated one, so a populated ring with no valid sequenc
 so the same file as item 1 settles it: run `vhdkit-cli inspect` on a fresh image. Recommended: check with that file.
 Cost: a fresh image from some tool could be reported corrupt.
 
+**19a. Child larger than its parent (default; you may reverse it).** 2.6.2.4 requires only an equal logical sector
+size, not equal virtual sizes. The part of a parent run that lies beyond the parent's virtual size reads as zeros, and
+`plan_read` reports it as a `Zero` extent (`src/disk.rs`, `next_piece`; `tests/diff.rs`). What Windows does is
+unverified. Options: zeros (default); refuse at open when the child is larger; fail the read. Recommended: keep.
+Cost: if Windows refuses such a chain, we read an image it would not open.
+
 ## D. Process and publishing
 
 **20. `publish = false` / crates.io.** Name `vhdkit` was free on 2026-12-03 (D1; trademarks not checked)

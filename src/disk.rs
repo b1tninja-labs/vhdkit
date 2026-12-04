@@ -539,7 +539,8 @@ impl<S: ByteSource> Image<S> {
     /// # Errors
     ///
     /// As [`plan_read`](Self::plan_read); [`Error::Unsupported`] when an extent needs a parent that
-    /// was not opened; the parent's own errors, including a range past the parent's end.
+    /// was not opened; the parent's own errors. A range beyond the parent's virtual size (a child
+    /// larger than its parent) reads as zeros.
     ///
     /// ```
     #[doc = include_str!("../docs/tiny_image.txt")]
@@ -577,8 +578,29 @@ impl<S: ByteSource> Image<S> {
         Ok(())
     }
 
-    /// The extent for the part of the block at `pos` that ends by `end`.
+    /// The extent for the part of the block at `pos` that ends by `end`. A parent run is cut at
+    /// the parent's virtual size: the part beyond it is a zero run, because a child may be larger
+    /// than its parent (2.6.2.4 requires only the same logical sector size) and the parent has no
+    /// bytes there. What Windows does for that range is unverified.
     fn next_piece(&self, pos: u64, end: u64, window: &mut EntryWindow) -> Result<Extent, Error> {
+        let piece = self.raw_piece(pos, end, window)?;
+        let (Extent::Parent { len }, Some(parent)) = (piece, self.parent.as_deref()) else {
+            return Ok(piece);
+        };
+        let parent_end = parent.virtual_size();
+        Ok(if pos >= parent_end {
+            Extent::Zero { len }
+        } else {
+            // pos < parent_end, so the subtraction cannot wrap.
+            Extent::Parent {
+                len: len.min(parent_end - pos),
+            }
+        })
+    }
+
+    /// The extent for the part of the block at `pos` that ends by `end`, before the parent's size
+    /// is applied.
+    fn raw_piece(&self, pos: u64, end: u64, window: &mut EntryWindow) -> Result<Extent, Error> {
         let block_size = u64::from(self.block_size());
         let block = pos / block_size;
         let within = pos % block_size;

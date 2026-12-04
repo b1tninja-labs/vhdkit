@@ -265,3 +265,52 @@ fn chain_overlay_budget_is_summed_over_the_chain() {
         Some(Error::Limit("log overlay"))
     );
 }
+
+/// A 2 MB parent holding a pattern in both blocks and a 4 MB child with no blocks of its own.
+fn short_parent_chain() -> (Vec<u8>, Vec<u8>) {
+    let mut parent = ImageBuilder::new(2 * MB, 1 << 20, 512);
+    parent.data_write = common::guid(0x30);
+    parent.disk_id = common::guid(0x31);
+    parent.present_block(0, |i| (i % 13) as u8 + 1);
+    parent.present_block(1, |i| (i % 17) as u8 + 1);
+    (parent.build(), child(common::guid(0x30)).build())
+}
+
+#[test]
+fn child_larger_than_parent_reads_zeros_past_the_parent() {
+    let (parent_img, child_img) = short_parent_chain();
+    let mut opener = PathOpener::new(vec![("parent.vhdx", parent_img.as_slice())]);
+    let image = Image::open_chain(child_img.as_slice(), &OpenOptions::new(), &mut opener).unwrap();
+    // Entirely past the parent's end.
+    let mut buf = [0xFFu8; 16];
+    image.read_at(3 * MB, &mut buf).unwrap();
+    assert_eq!(buf, [0u8; 16]);
+    // Straddling 2 MB: the parent's last bytes, then zeros.
+    let mut buf = [0xFFu8; 16];
+    image.read_at(2 * MB - 8, &mut buf).unwrap();
+    for (i, &x) in buf[..8].iter().enumerate() {
+        let o = (1 << 20) - 8 + i;
+        assert_eq!(x, (o % 17) as u8 + 1, "byte {i}");
+    }
+    assert_eq!(&buf[8..], &[0u8; 8]);
+    // The whole disk reads.
+    let mut all = vec![0xFFu8; 4 << 20];
+    image.read_at(0, &mut all).unwrap();
+    assert!(all[2 << 20..].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn plan_splits_a_parent_extent_at_the_parents_end() {
+    let (parent_img, child_img) = short_parent_chain();
+    let mut opener = PathOpener::new(vec![("parent.vhdx", parent_img.as_slice())]);
+    let image = Image::open_chain(child_img.as_slice(), &OpenOptions::new(), &mut opener).unwrap();
+    assert_eq!(
+        plan(&image, 2 * MB - 8, 16),
+        [Extent::Parent { len: 8 }, Extent::Zero { len: 8 }]
+    );
+    assert_eq!(plan(&image, 3 * MB, 100), [Extent::Zero { len: 100 }]);
+    assert_eq!(
+        plan(&image, 0, 4 * MB),
+        [Extent::Parent { len: 2 * MB }, Extent::Zero { len: 2 * MB }]
+    );
+}

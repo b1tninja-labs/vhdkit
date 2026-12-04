@@ -266,6 +266,14 @@ BAT region entry in the region table at 192 KB, and compare them with the region
 header gives a FileWriteGuid to compare against any tool that prints it. Neither `qemu-img` nor an elevated `diskpart`
 was available in the session that wrote this, so it was not run.
 
+## Differencing child larger than its parent (2026-12-03)
+
+- Decision (a default the owner may reverse, `docs/owner-decisions.md` 19a): 2.6.2.4 requires the child and parent to
+  have the same logical sector size and says nothing about equal virtual sizes. A parent run that lies beyond the
+  parent's virtual size reads as zeros, and `plan_read` cuts the `Parent` extent at the parent's end and reports the
+  rest as `Zero`, so a plan never promises bytes the parent cannot give. What Windows does for that range is
+  **unverified**.
+
 ## Re-check against the served text (2026-12-02)
 
 MS-VHDX, MS-DTYP, MS-RSVD and MS-ERREF are now in the openspecs collection. Re-read: MS-VHDX 2.6.2.6.3 says

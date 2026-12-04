@@ -100,8 +100,9 @@ impl RegionTable {
     ///
     /// Checked: signature `regi`; the CRC-32C over the whole 64 KB with the checksum field zero;
     /// `EntryCount` at most 2,047 (before anything is sized from it); each entry's offset a multiple
-    /// of 1 MB and at least 1 MB, length a non-zero multiple of 1 MB, offset plus length without
-    /// overflow; GUIDs unique. The reserved header word is ignored (2.2.3.1).
+    /// of 1 MB and at least 1 MB, length a multiple of 1 MB (zero is allowed here: 2.2.3.2 does not
+    /// forbid it, and [`resolve`](Self::resolve) refuses it only for the two known regions), offset
+    /// plus length without overflow; GUIDs unique. The reserved header word is ignored (2.2.3.1).
     ///
     /// # Errors
     ///
@@ -132,7 +133,7 @@ impl RegionTable {
             if entry.file_offset % MIB != 0 || entry.file_offset < MIB {
                 return Err(Error::Invalid("region offset"));
             }
-            if entry.length == 0 || u64::from(entry.length) % MIB != 0 {
+            if u64::from(entry.length) % MIB != 0 {
                 return Err(Error::Invalid("region length"));
             }
             if entry
@@ -156,7 +157,10 @@ impl RegionTable {
     ///
     /// * A region with `Required` set that is neither the BAT nor the metadata region refuses the
     ///   open ([`Error::Unsupported`], 2.2.3.2); unknown optional regions are skipped.
-    /// * No two entries (known or not), and none with the log, may overlap (2.2.3.2). The header
+    /// * A BAT or metadata region of length zero is refused ([`Error::Invalid`]); an empty unknown
+    ///   region is skipped.
+    /// * No two entries (known or not), and none with the log, may overlap (2.2.3.2); an empty region
+    ///   overlaps nothing. The header
     ///   section is excluded by the 1 MB minimum offset.
     /// * Both known regions must be present ([`Error::Corrupt`]).
     ///
@@ -171,10 +175,16 @@ impl RegionTable {
                 offset: e.file_offset,
                 length: u64::from(e.length),
             };
-            if e.guid == Guid::REGION_BAT {
-                bat = Some(region);
-            } else if e.guid == Guid::REGION_METADATA {
-                metadata = Some(region);
+            if e.guid == Guid::REGION_BAT || e.guid == Guid::REGION_METADATA {
+                // 2.2.3.2 allows a zero length in general; a BAT or metadata region cannot be empty.
+                if e.length == 0 {
+                    return Err(Error::Invalid("region length"));
+                }
+                if e.guid == Guid::REGION_BAT {
+                    bat = Some(region);
+                } else {
+                    metadata = Some(region);
+                }
             } else if e.is_required() {
                 return Err(Error::Unsupported("required region"));
             }

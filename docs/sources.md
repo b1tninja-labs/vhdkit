@@ -166,7 +166,11 @@ vectors taken from a published document remain the CRC-32C ones.
 
 - Header `Reserved` "MUST be set to 0 and ignored": ignored. Entry offset and length are multiples of 1 MB, offset at
   least 1 MB. Objects must not overlap each other, the log, or BAT blocks (the last belongs to `vhdx.bat.offsets`).
-- Crate choices (spec silent): a zero `Length` is refused; any non-zero `Required` word counts as required (only 1 is
+- Decision 2026-12-03 (review finding): 2.2.3.2 says only that `Length` "MUST be a multiple of 1 MB", which 0 satisfies, so a zero
+  `Length` is accepted by `RegionTable::parse` and skipped when it is an unknown optional region (an empty region overlaps
+  nothing); a zero-length BAT or metadata region is refused by `resolve`, and a `Required` = 1 unknown region stays
+  unsupported.
+- Crate choices (spec silent): any non-zero `Required` word counts as required (only 1 is
   defined); the first valid copy is used (D8), and `TableRead` reports whether the other copy was valid and whether the
   two agree; a known region with `Required` = 0 is still accepted.
 

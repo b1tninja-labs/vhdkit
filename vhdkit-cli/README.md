@@ -69,6 +69,11 @@ A GUID is printed lowercase in the 8-4-4-4-12 form, with the first three fields 
 text of `virtual_disk_id`, `data_write_guid`, `file_write_guid`, `parent_linkage` and `parent_linkage2` was
 confirmed against seven real images on 2026-12-03 (`docs/sources.md`, "Real-image check"; `ROADMAP.md`, `vhdx.guid`).
 
+**Do not use `virtual_disk_id` or `data_write_guid` to recognise a file or to detect a loop when walking a chain
+yourself.** A differencing child written by Windows (`New-VHD -Differencing`) carries the same `virtual_disk_id` and
+`data_write_guid` as its parent (`docs/sources.md`, "Windows-written images"). Use `file_write_guid`, as the library's
+own chain walk does, together with a depth cap.
+
 ## Example
 
 **Derived output.** There is no real image: this file was built by the library's test builder (`tests/common`), from

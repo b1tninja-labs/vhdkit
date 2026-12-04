@@ -157,6 +157,31 @@ fn both_invalid_is_corrupt() {
 }
 
 #[test]
+fn equal_sequence_numbers_have_no_current_header() {
+    // Two valid headers with different contents but the same SequenceNumber: neither is greater,
+    // so there is no current header and the image is corrupt (this crate's reading of 2.2.2).
+    let a = build(&Fields {
+        sequence: 5,
+        ..Fields::default()
+    });
+    let mut b = build(&Fields {
+        sequence: 5,
+        ..Fields::default()
+    });
+    b[16..32].copy_from_slice(&[0x33; 16]);
+    b[4..8].fill(0);
+    let crc = checksum(&b);
+    b[4..8].copy_from_slice(&crc.to_le_bytes());
+    assert!(Header::parse(&a).is_ok() && Header::parse(&b).is_ok());
+    for img in [image(Some(&a), Some(&b)), image(Some(&b), Some(&a))] {
+        assert_eq!(
+            read_current(&img[..]),
+            Err(Error::Corrupt("no current header"))
+        );
+    }
+}
+
+#[test]
 fn version_other_than_one_is_refused() {
     for v in [0u16, 2, 0xFFFF] {
         let h = Header::parse(&build(&Fields {

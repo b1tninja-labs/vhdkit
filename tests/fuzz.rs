@@ -858,20 +858,10 @@ fn options(iter: usize) -> OpenOptions {
         .with_replay_limits(ReplayLimits::new().with_overlay_cap(1 << 20))
 }
 
-thread_local! {
-    /// Extra bytes the current test thread allows over `BYTES_PER_CASE_FLAT`; 0 for the default tests.
-    static READ_AMPLIFICATION_ALLOWANCE: Cell<u64> = const { Cell::new(0) };
-}
-
-/// Known finding (reported, not fixed here): `read_at` of 1 MiB over a partially present block whose
-/// sector bitmap alternates requests about 68 MB through the source, one 64 KiB BAT window per
-/// extent, in the default layout as much as the Windows one. The Windows-layout tests allow for it
-/// so the campaign can look for other defects; everything else (time, panics, `inspect`) is held.
-const KNOWN_READ_AMPLIFICATION: u64 = 1 << 30;
+thread_local! {}
 
 fn check_bound(total: &Cell<u64>, files: &[usize]) {
     let bound = BYTES_PER_CASE_FLAT
-        + READ_AMPLIFICATION_ALLOWANCE.with(Cell::get)
         + BYTES_PER_CASE_PER_FILE_BYTE * files.iter().map(|&l| l as u64).sum::<u64>();
     assert!(
         total.get() <= bound,
@@ -1086,7 +1076,6 @@ const WIN_ITERATIONS: usize = 250;
 
 #[test]
 fn fuzz_windows_layout_images() {
-    READ_AMPLIFICATION_ALLOWANCE.with(|a| a.set(KNOWN_READ_AMPLIFICATION));
     for (seed, base) in [
         (win_dynamic(), 0x5851_F42D_4C95_7F2D),
         (win_logged(), 0x1405_7B7E_F767_814F),
@@ -1099,7 +1088,6 @@ fn fuzz_windows_layout_images() {
 
 #[test]
 fn fuzz_windows_layout_chain() {
-    READ_AMPLIFICATION_ALLOWANCE.with(|a| a.set(KNOWN_READ_AMPLIFICATION));
     let child = win_child();
     let parent = win_parent();
     {

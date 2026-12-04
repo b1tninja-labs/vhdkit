@@ -339,3 +339,77 @@ fn plan_splits_a_parent_extent_at_the_parents_end() {
         [Extent::Parent { len: 2 * MB }, Extent::Zero { len: 2 * MB }]
     );
 }
+
+/// A source that counts the bytes requested through it, for the whole chain.
+struct Counted<'a> {
+    bytes: &'a [u8],
+    total: &'a std::cell::Cell<u64>,
+}
+
+impl vhdkit::ByteSource for Counted<'_> {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.total.set(self.total.get() + buf.len() as u64);
+        self.bytes.read_at(offset, buf)
+    }
+}
+
+struct CountedOpener<'a> {
+    parent: &'a [u8],
+    total: &'a std::cell::Cell<u64>,
+}
+
+impl<'a> vhdkit::disk::ParentOpener<Counted<'a>> for CountedOpener<'a> {
+    fn open_parent(
+        &mut self,
+        _: &[vhdkit::parent::Candidate<'_>],
+    ) -> Result<Option<Counted<'a>>, Error> {
+        Ok(Some(Counted {
+            bytes: self.parent,
+            total: self.total,
+        }))
+    }
+}
+
+#[test]
+fn a_read_over_many_parent_extents_does_not_reread_the_bat_window_per_extent() {
+    // Found by the Windows-layout fuzzer: a 1 MiB read over a partially present block whose sector
+    // bitmap alternates is about 2048 extents, half of them `Parent`. Each parent read planned
+    // itself with a fresh 64 KiB BAT window, so one read requested about 68 MB of a 1 MiB range.
+    let mut parent = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    parent.data_write = common::guid(7);
+    parent.disk_id = common::guid(0x71);
+    parent.file_write = parent.disk_id;
+    let parent_img = parent.build();
+    let mut c = child(common::guid(7));
+    let m = c.present_block(0, |i| (i % 251) as u8);
+    c.set_payload(0, STATE_PARTIALLY_PRESENT, m);
+    c.set_bitmap(0, &vec![0xAAu8; 1 << 20]);
+    let child_img = c.build();
+
+    let total = std::cell::Cell::new(0);
+    let mut opener = CountedOpener {
+        parent: &parent_img,
+        total: &total,
+    };
+    let source = Counted {
+        bytes: &child_img,
+        total: &total,
+    };
+    let image = Image::open_chain(source, &OpenOptions::new(), &mut opener).unwrap();
+    let before = total.get();
+    let mut buf = vec![0u8; 1 << 20];
+    image.read_at(0, &mut buf).unwrap();
+    let cost = total.get() - before;
+    // The data is 1 MiB; each extent may cost a bitmap read (64 bytes) and a few BAT entries.
+    assert!(cost < 4 * (1 << 20), "a 1 MiB read requested {cost} bytes");
+    // Bit 0 of 0xAA is clear (sector 0 comes from the all-zero parent), bit 1 is set (sector 1 from
+    // this file's block).
+    assert!(buf[..512].iter().all(|&x| x == 0));
+    for (i, &x) in buf[512..1024].iter().enumerate() {
+        assert_eq!(x, ((512 + i) % 251) as u8, "byte {i}");
+    }
+    assert!(buf[1024..1536].iter().all(|&x| x == 0));
+}

@@ -294,6 +294,8 @@ pub struct BitmapEntry {
 pub struct EntryWindow {
     start: u64,
     bytes: Vec<u8>,
+    /// The most bytes one refill reads: [`EntryWindow::LEN`] unless the caller knows it needs fewer.
+    cap: u64,
 }
 
 impl EntryWindow {
@@ -306,6 +308,22 @@ impl EntryWindow {
         Self {
             start: 0,
             bytes: Vec::new(),
+            cap: Self::LEN,
+        }
+    }
+
+    /// An empty window whose refills read at most enough for `entries` consecutive entries (and
+    /// never more than [`LEN`](Self::LEN)). A short read of a few hundred bytes then costs a few
+    /// dozen bytes of BAT, not a whole window; an entry outside what was read simply refills.
+    #[must_use]
+    pub fn for_entries(entries: u64) -> Self {
+        let cap = entries
+            .saturating_mul(ENTRY_SIZE)
+            .clamp(ENTRY_SIZE, Self::LEN);
+        Self {
+            start: 0,
+            bytes: Vec::new(),
+            cap,
         }
     }
 
@@ -320,7 +338,7 @@ impl EntryWindow {
         let held = self.bytes.len() as u64;
         if self.bytes.is_empty() || at < self.start || at - self.start + ENTRY_SIZE > held {
             // The caller checked `at + 8 <= region_end`, so the length is at least 8.
-            let len = Self::LEN.min(region_end - at);
+            let len = self.cap.min(region_end - at);
             let len = usize::try_from(len).map_err(|_| Error::Limit("BAT window"))?;
             self.bytes.clear();
             self.bytes.resize(len, 0);

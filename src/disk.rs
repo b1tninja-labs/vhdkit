@@ -525,12 +525,22 @@ impl<S: ByteSource> Image<S> {
         if end > self.virtual_size() {
             return Err(Error::Invalid("read past the end of the virtual disk"));
         }
+        // The payload entries this range touches, plus the sector bitmap entries interleaved among
+        // them and some slack. A parent read for a few hundred bytes then reads a few dozen bytes of
+        // BAT instead of a full window (one read per `Parent` extent otherwise, 128 times the data).
+        let block = u64::from(self.block_size());
+        let span = if len == 0 {
+            0
+        } else {
+            (end - 1) / block - offset / block + 1
+        };
+        let entries = span + span / self.geometry().chunk_ratio() + 3;
         Ok(Plan {
             image: self,
             pos: offset,
             end,
             pending: None,
-            window: EntryWindow::new(),
+            window: EntryWindow::for_entries(entries),
         })
     }
 

@@ -344,3 +344,15 @@ rejected or mishandled. What the real files showed, and what was done about it:
 - Not covered by any real file: allocated dynamic blocks, `PARTIALLY_PRESENT`, a present sector bitmap entry and its bit
   order (every dynamic BAT is all zero), user metadata, a non-zero `LogGuid` written by Windows, a log that wraps, two
   region table copies that disagree, a differencing image that holds data.
+
+## Read amplification through a parent (2026-12-04)
+
+The Windows-layout fuzzer found that `read_at` of 1 MiB over a partially present block with an alternating sector
+bitmap requested about 68 MB through the source: about 2048 extents, half of them `Parent`, and each parent read planned
+itself with a fresh 64 KiB BAT window (one refill per extent, about 128 times the data). It reproduced with the default
+builder too, so it was not specific to the Windows layout. A plan now sizes its window to the entries its range can
+touch (`EntryWindow::for_entries`: the blocks spanned, the interleaved bitmap entries, and slack), so a short read costs
+a few dozen bytes of BAT; an entry outside the window refills, so correctness is unchanged. Test:
+`diff::a_read_over_many_parent_extents_does_not_reread_the_bat_window_per_extent` (it requested 67,862,720 bytes before
+the change). The fuzzer's temporary allowance for this is removed, so the Windows-layout tests run under the original
+byte bound.

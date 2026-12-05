@@ -10,8 +10,6 @@ repository = "https://github.com/b1tninja-labs/vhdkit"
 keywords = ["vhdx", "virtual-disk", "hyper-v", "disk-image", "cli"]
 categories = ["command-line-utilities", "filesystem"]
 include = ["src/**", "tests/**", "README.md", "clippy.toml", "rustfmt.toml", "rust-toolchain.toml"]
-# Same rule as the library: publishing is the owner's decision (ROADMAP.md, D1).
-publish = false
 
 [[bin]]
 name = "vhdkit-cli"

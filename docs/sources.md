@@ -330,6 +330,16 @@ protective MBR signature `55 AA` at offset 510 of sector 0 and the ASCII `EFI PA
 on 2026-12-05. It does not check the file system or any data past the first sectors; the remaining items under
 "Not covered" below stay open until a test reads them from this image or from a differencing image that holds data.
 
+**A differencing child of that image (2026-12-05).** A second gated test, `VHDKIT_REAL_CHILD`, names a freshly created,
+empty Hyper-V differencing child (`New-VHD -Differencing -ParentPath`, 4 MiB, made outside the base's folder; the base
+stays read-only and was never opened for writing). The chain resolves the parent by the locator's candidate paths, and
+22 reads of 4 KiB spread over the 64 GiB disk through the chain equal the same reads of the base opened on its own
+(7 of them are non-zero data: the partition table and file-system structures). Breaking the `Parent` read path to
+zero-fill made the test fail at offset 0; restored. This is a real `Parent` extent over real Windows data, but the child
+holds no data of its own, so a child block that overrides the parent, a partially present block and a sector bitmap
+entry are still not covered by a real file (`docs/sources.md` "Not covered"). `prepared.vhdx` (a child of the same
+base that holds a guest credential) is deliberately not used.
+
 Audit of the nine files against the test builder and the parsers (2026-12-04, three read-only passes). No file was
 rejected or mishandled. What the real files showed, and what was done about it:
 

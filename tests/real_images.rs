@@ -141,3 +141,69 @@ fn large_real_image_reads_through_the_virtual_disk() {
     assert_eq!(&s1[0..8], b"EFI PART", "GPT header signature");
     eprintln!("real image ok, virtual size {}", img.virtual_size());
 }
+
+/// Resolves the parent by the candidate paths and opens it read-only through `FileSource`.
+struct PathOpener;
+
+impl ParentOpener<FileSource> for PathOpener {
+    fn open_parent(&mut self, candidates: &[Candidate<'_>]) -> Result<Option<FileSource>, Error> {
+        for c in candidates {
+            let p = Path::new(c.path);
+            if p.is_file() {
+                return Ok(Some(FileSource::open(p)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// `VHDKIT_REAL_CHILD` names a freshly created, empty differencing child (Hyper-V `New-VHD -Differencing`) of the
+/// large base image named by `VHDKIT_REAL_IMAGE`. Every virtual byte of the child is a Parent extent, so a read
+/// through the chain must equal the same read of the base opened on its own. Both are opened read-only.
+#[test]
+fn differencing_child_of_a_large_real_image_reads_the_parents_bytes() {
+    let (Some(child), Some(base)) = (
+        std::env::var_os("VHDKIT_REAL_CHILD"),
+        std::env::var_os("VHDKIT_REAL_IMAGE"),
+    ) else {
+        return;
+    };
+    let chain = Image::open_chain(
+        FileSource::open(Path::new(&child)),
+        &OpenOptions::new(),
+        &mut PathOpener,
+    )
+    .unwrap_or_else(|e| panic!("open_chain: {e:?}"));
+    let solo = Image::open(FileSource::open(Path::new(&base)), &OpenOptions::new()).unwrap();
+    assert_eq!(chain.virtual_size(), solo.virtual_size());
+    let size = solo.virtual_size();
+    let mut offsets = vec![0u64, 512, 1 << 20, (1 << 20) - 512, size - 4096];
+    // A fixed stride across the whole disk, never the same block twice in a row.
+    let mut o = 3 << 20;
+    while o < size - 4096 {
+        offsets.push(o + 512 * (o % 7));
+        o += 1_000_003 * 4096;
+    }
+    let mut compared = 0;
+    let mut nonzero = 0;
+    for off in offsets {
+        let mut a = [0u8; 4096];
+        let mut b = [0u8; 4096];
+        chain
+            .read_at(off, &mut a)
+            .unwrap_or_else(|e| panic!("chain read at {off}: {e:?}"));
+        solo.read_at(off, &mut b)
+            .unwrap_or_else(|e| panic!("base read at {off}: {e:?}"));
+        assert_eq!(a, b, "child and base differ at virtual offset {off}");
+        compared += 1;
+        if a.iter().any(|&x| x != 0) {
+            nonzero += 1;
+        }
+    }
+    assert!(compared > 20, "{compared}");
+    assert!(
+        nonzero > 2,
+        "the comparison must include real data, not only zeros ({nonzero} of {compared})"
+    );
+    eprintln!("compared {compared} offsets, {nonzero} with data");
+}

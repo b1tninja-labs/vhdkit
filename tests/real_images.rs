@@ -68,3 +68,76 @@ fn windows_written_images_open_and_their_chains_resolve() {
         eprintln!("{name}: ok, virtual size {}", img.virtual_size());
     }
 }
+
+/// A file read through positioned reads: the image is never loaded whole and is opened read-only.
+struct FileSource {
+    file: std::fs::File,
+    len: u64,
+}
+
+impl FileSource {
+    fn open(path: &Path) -> FileSource {
+        let file = std::fs::OpenOptions::new().read(true).open(path).unwrap();
+        let len = file.metadata().unwrap().len();
+        FileSource { file, len }
+    }
+}
+
+impl ByteSource for FileSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or(Error::Truncated)?;
+        if end > self.len {
+            return Err(Error::Truncated);
+        }
+        #[cfg(windows)]
+        let mut done = 0;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            while done < buf.len() {
+                let n = self
+                    .file
+                    .seek_read(&mut buf[done..], offset + done as u64)
+                    .map_err(|_| Error::Truncated)?;
+                if n == 0 {
+                    return Err(Error::Truncated);
+                }
+                done += n;
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file
+                .read_exact_at(buf, offset)
+                .map_err(|_| Error::Truncated)?;
+        }
+        Ok(())
+    }
+}
+
+/// `VHDKIT_REAL_IMAGE` names one large Windows-written VHDX (a Windows Server evaluation base image, read-only,
+/// kept outside every repository). Opened read-only through positioned reads. The reader's claims are checked
+/// against bytes that are defined by other standards: the protective MBR signature in the first sector and the
+/// GPT header signature in the second. `docs/sources.md`, "Windows-written images".
+#[test]
+fn large_real_image_reads_through_the_virtual_disk() {
+    let Some(path) = std::env::var_os("VHDKIT_REAL_IMAGE") else {
+        return;
+    };
+    let src = FileSource::open(Path::new(&path));
+    let img = Image::open(src, &OpenOptions::new()).unwrap_or_else(|e| panic!("open: {e:?}"));
+    assert!(img.virtual_size() > 0);
+    let mut s0 = [0u8; 512];
+    img.read_at(0, &mut s0).unwrap();
+    assert_eq!(&s0[510..512], &[0x55, 0xAA], "protective MBR signature");
+    let mut s1 = [0u8; 512];
+    img.read_at(512, &mut s1).unwrap();
+    assert_eq!(&s1[0..8], b"EFI PART", "GPT header signature");
+    eprintln!("real image ok, virtual size {}", img.virtual_size());
+}

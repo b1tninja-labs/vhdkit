@@ -318,7 +318,17 @@ no identity of a file, only of the disk.
 
 `tests/real_images.rs` opens every `.vhdx` in the directory named by `VHDKIT_REAL_DIR` (skipped when unset; no image
 is stored in the repository, so CI does not run it) and walks the chains. Not covered: a Windows image with data
-written (mounting needs elevation), a log written by Windows, and images from the evaluation VMs.
+written (mounting needs elevation), and a log written by Windows.
+
+**A large Windows-written image (2026-12-05).** `tests/real_images.rs` also has a test gated on `VHDKIT_REAL_IMAGE`
+that names one file: the Windows Server 2025 Datacenter evaluation base image, build 26100.1742, en-US, 11,686,379,520
+bytes, a dynamic VHDX of 64 GiB virtual size with 1 MiB blocks, 512-byte logical and 4096-byte physical sectors, no
+parent, marked read-only. It lives outside every repository (Microsoft evaluation media under Microsoft's terms) and is
+opened read-only through positioned reads, never loaded whole. `vhdkit-cli inspect` read 238,128 bytes of it. The test
+reads the first two virtual sectors, which are allocated blocks, and checks bytes that other standards define: the
+protective MBR signature `55 AA` at offset 510 of sector 0 and the ASCII `EFI PART` at offset 0 of sector 1. It passed
+on 2026-12-05. It does not check the file system or any data past the first sectors; the remaining items under
+"Not covered" below stay open until a test reads them from this image or from a differencing image that holds data.
 
 Audit of the nine files against the test builder and the parsers (2026-12-04, three read-only passes). No file was
 rejected or mishandled. What the real files showed, and what was done about it:

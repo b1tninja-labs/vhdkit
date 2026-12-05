@@ -9,8 +9,12 @@ readme = "README.md"
 repository = "https://github.com/b1tninja-labs/vhdkit"
 keywords = ["vhdx", "virtual-disk", "hyper-v", "disk-image", "parser"]
 categories = ["parser-implementations", "no-std", "filesystem"]
-# Not shipped: agent instructions and the owner's private decision log.
-exclude = ["AGENTS.md", "docs/ci-proposal.md", "docs/owner-decisions.md"]
+# An allow-list, so nothing new ships by accident. Not shipped: agent instructions and the owner's decision log.
+include = [
+    "src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE", "PLAN.md", "ROADMAP.md",
+    "docs/layout.md", "docs/msrv.md", "docs/sources.md", "docs/publishing.md", "docs/tiny_image.txt",
+    "clippy.toml", "rustfmt.toml", "rust-toolchain.toml",
+]
 # The name `vhdkit` was checked on 2026-12-03 and is free on crates.io, PyPI and npm (ROADMAP.md, D1).
 # Publishing is a separate owner decision: remove this line only when the owner decides to publish.
 publish = false

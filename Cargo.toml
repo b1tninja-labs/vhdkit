@@ -15,9 +15,7 @@ include = [
     "docs/layout.md", "docs/msrv.md", "docs/sources.md", "docs/publishing.md", "docs/tiny_image.txt",
     "clippy.toml", "rustfmt.toml", "rust-toolchain.toml",
 ]
-# The name `vhdkit` was checked on 2026-12-03 and is free on crates.io, PyPI and npm (ROADMAP.md, D1).
-# Publishing is a separate owner decision: remove this line only when the owner decides to publish.
-publish = false
+# The name `vhdkit` was checked on 2026-12-03 and was free on crates.io; the owner decided to publish on 2026-12-05.
 
 [lints.rust]
 unsafe_code = "forbid"

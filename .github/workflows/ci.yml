@@ -10,10 +10,6 @@ jobs:
     name: check (${{ matrix.os }}, ${{ matrix.crate }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    # The vhdkit-cli tests have only ever been run on Windows. The ubuntu CLI leg
-    # is unproven on Linux, so it may fail without failing the workflow; the first
-    # run tells us. Remove this line once that leg has gone green.
-    continue-on-error: ${{ matrix.os == 'ubuntu-latest' && matrix.crate == 'vhdkit-cli' }}
     strategy:
       fail-fast: false
       matrix:

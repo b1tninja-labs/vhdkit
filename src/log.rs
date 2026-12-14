@@ -843,6 +843,17 @@ fn find_active<S: ByteSource + ?Sized>(
         let tail_index = last
             .as_ref()
             .and_then(|h| starts.iter().position(|&p| p == u64::from(h.tail)));
+        // Step 6. An empty sequence: one sector on. Otherwise past the sequence, valid or not.
+        // When the head's tail is outside it, it is also outside every suffix of it, and the
+        // sectors inside its entries start with `data` or a descriptor signature, so none of the
+        // 4 KB steps the text takes from here can find anything before the sequence's end. Taking
+        // them would walk each suffix again, quadratic in the entries and reading nothing, so the
+        // budget would not stop it.
+        let next_tail = if starts.is_empty() {
+            (current_tail + SECTOR) % size
+        } else {
+            head_pos
+        };
         // Step 5.
         if let (Some(head), Some(tail_index)) = (last, tail_index) {
             let newer = candidate
@@ -855,12 +866,8 @@ fn find_active<S: ByteSource + ?Sized>(
                     head,
                 });
             }
-            // Step 6, valid: continue after the sequence.
-            current_tail = head_pos;
-        } else {
-            // Step 6, empty or invalid: one sector on.
-            current_tail = (current_tail + SECTOR) % size;
         }
+        current_tail = next_tail;
         // Step 7. The text says "less than"; equality is no progress and would not terminate.
         if current_tail <= old_tail {
             break;

@@ -891,3 +891,23 @@ fn reads_through_many_writes_do_not_scan_every_write() {
     let took = start.elapsed();
     assert!(took.as_secs_f64() < 2.0, "50,000 reads took {took:?}");
 }
+
+/// A long run of consecutive entries whose head names a tail outside the run is one invalid
+/// sequence, and so is every suffix of it. Walking each suffix again is quadratic in the log and
+/// reads nothing, so the scan budget never ends it.
+#[test]
+fn long_invalid_run_is_scanned_in_linear_time() {
+    const LEN: usize = 64 << 20;
+    let entries = LEN / 4096 - 1;
+    let mut img = vec![0u8; LOG_OFF + LEN];
+    for i in 0..entries {
+        let entry = build(&E::new(i as u64 + 1, entries, vec![]));
+        img[LOG_OFF + i * 4096..][..4096].copy_from_slice(&entry);
+    }
+    let mut h = header(guid(7));
+    h.log_length = u32::try_from(LEN).unwrap();
+    let start = std::time::Instant::now();
+    assert!(matches!(run(&img, &h), Err(Error::Corrupt(_))));
+    let took = start.elapsed();
+    assert!(took.as_secs() < 10, "{took:?}");
+}

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 (unreleased)
 
 - `header::read_current` (and so every open) returns `Error::Source` or `Error::Limit` for a header slot the source
   cannot deliver, instead of using the other slot, which may be stale.

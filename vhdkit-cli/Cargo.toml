@@ -1,6 +1,6 @@
 [package]
 name = "vhdkit-cli"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Command-line front end of vhdkit: a bounded, read-only inspection of one VHDX file, one line of JSON."
@@ -9,14 +9,14 @@ readme = "README.md"
 repository = "https://github.com/b1tninja-labs/vhdkit"
 keywords = ["vhdx", "virtual-disk", "hyper-v", "disk-image", "cli"]
 categories = ["command-line-utilities", "filesystem"]
-include = ["src/**", "tests/**", "README.md", "clippy.toml", "rustfmt.toml", "rust-toolchain.toml"]
+include = ["src/**", "tests/**", "README.md", "LICENSE", "NOTICE", "clippy.toml", "rustfmt.toml", "rust-toolchain.toml"]
 
 [[bin]]
 name = "vhdkit-cli"
 path = "src/main.rs"
 
 [dependencies]
-vhdkit = { path = "..", version = "0.1.0" }
+vhdkit = { path = "..", version = "0.1.1" }
 
 [lints.rust]
 unsafe_code = "forbid"

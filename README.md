@@ -6,8 +6,7 @@ The crate owns no file, socket, clock or random source and contains no `unsafe` 
 `no_std` with `alloc`. The caller supplies bytes through the `ByteSource` trait; the reader never writes an image, never
 rewrites a header or a parent path, and replays the log only in memory, on request.
 
-`publish = false`: the name `vhdkit` was found free on crates.io, PyPI and npm on 2026-12-03 (`ROADMAP.md`, D1), but
-publishing is the owner's decision and has not been made. There are no dependencies.
+Published on crates.io as `vhdkit`, with the `vhdkit-cli` command-line front end. There are no dependencies.
 
 ## What is built
 
@@ -44,16 +43,17 @@ first valid copy is used) and the default caps (D6).
 
 ## Caveat: every test image is derived
 
-The specification has no structure example (its section 3 is "None"). Every image in the tests, and in the examples
-below, is hand-built by the test builder in `tests/common/mod.rs` from layouts recovered from the specification
-(`docs/sources.md`, "M0 recovery"). Exception: on 2026-12-03 the structure bytes (first 1.5 MiB only) of seven real VHDX files written by WSL and Docker
-were read once, outside the test suite, to confirm the GUID byte order (`docs/sources.md`, "Real-image check"); no
-image is stored in the repository, so no test reads one.
+The specification has no structure example (its section 3 is "None"). Every image stored in the tests, and in the
+examples below, is hand-built by the test builder in `tests/common/mod.rs` from layouts recovered from the
+specification (`docs/sources.md`, "M0 recovery"). No disk image is kept in the repository. The reader has also been
+run against images written by Windows (Hyper-V `New-VHD`, including differencing chains, and a Windows Server 2025
+evaluation image) through tests that are skipped unless environment variables name the files (`tests/real_images.rs`,
+`docs/sources.md`, "Windows-written images"), so CI does not run them.
 
 [MS-VHDX] does not state the byte order of its GUIDs (`docs/sources.md` R7, `ROADMAP.md` `vhdx.guid`). The crate holds a
 GUID as the 16 bytes in the file and prints it as `Data1-Data2-Data3-Data4`, with the first three fields little-endian,
 the packet representation of [MS-DTYP] 2.3.4.2. The two region GUIDs the reader compares against matched in all seven
-real files. No differencing, fixed or Hyper-V-written image was read.
+real files. Later real-image checks are recorded in `docs/sources.md`.
 
 ## Hostile-input stance
 

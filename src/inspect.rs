@@ -3,7 +3,10 @@
 //! [`inspect`] reads the file type identifier, the current header, the region table, the metadata
 //! and (for a non-differencing image) a bounded run of BAT entries, and reports what they say. It
 //! never follows a parent, never replays the log (it only says whether one is pending) and never
-//! writes. Every byte it reads goes through a counter that fails with [`Error::Limit`] once
+//! writes. With a log pending ([`Inspection::log_pending`]) every value read past the headers is
+//! the file's before replay: it may be stale, or the inspection may fail on a valid image. 2.3.3
+//! requires replay before such reads; use [`Image::open`](crate::disk::Image::open) with replay for
+//! values to act on. Every byte it reads goes through a counter that fails with [`Error::Limit`] once
 //! [`Limits::max_bytes_read`] would be passed, and every count and length is checked before it sizes
 //! an allocation, so a hostile image gives an error and not a hang.
 //!
@@ -98,7 +101,8 @@ pub struct Inspection {
     pub file_write_guid: Guid,
     /// The `LeaveBlockAllocated` flag.
     pub leave_block_allocated: bool,
-    /// Whether a log is pending replay (nothing was replayed).
+    /// Whether a log is pending replay. Nothing was replayed, so when this is `true` the other
+    /// values may be stale (the header's GUIDs excepted).
     pub log_pending: bool,
     /// How many payload block entries were read to classify the disk.
     pub entries_scanned: u64,

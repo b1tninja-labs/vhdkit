@@ -403,3 +403,118 @@ fn windowed_plans_match_the_per_entry_reference() {
         assert_eq!(flat, whole[from as usize..(from + len) as usize]);
     }
 }
+
+/// A source whose reads starting at `bad` fail with [`Error::Source`].
+struct Failing<'a> {
+    bytes: &'a [u8],
+    bad: u64,
+}
+
+impl vhdkit::ByteSource for Failing<'_> {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        if offset == self.bad {
+            return Err(Error::Source);
+        }
+        vhdkit::ByteSource::read_at(self.bytes, offset, buf)
+    }
+}
+
+/// An unreadable header slot is not an invalid one: the slot that could not be read may be the
+/// current header (2.2.2), so the other one must not silently take its place.
+#[test]
+fn unreadable_header_slot_is_not_replaced_by_the_other() {
+    let img = ImageBuilder::new(4 * MB, 1 << 20, 512).build();
+    for bad in [64 * 1024, 128 * 1024] {
+        let source = Failing { bytes: &img, bad };
+        assert_eq!(
+            Image::open(source, &OpenOptions::new()).map(|_| ()),
+            Err(Error::Source),
+            "slot at {bad}"
+        );
+    }
+}
+
+/// A non-zero `LogGuid` says the log is not empty (2.2.2); with no log there is no sequence to
+/// replay, and 2.3.3 says such a file must not be opened.
+#[test]
+fn log_guid_without_a_log_is_refused() {
+    let mut b = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    b.log_guid = common::guid(0x1C);
+    let img = b.build();
+    for replay in [false, true] {
+        let got = Image::open(&img[..], &OpenOptions::new().with_log_replay(replay));
+        assert!(matches!(got, Err(Error::Corrupt(_))), "replay {replay}");
+    }
+}
+
+/// Add an optional region of an unknown kind at `offset` MB to both region tables.
+fn add_unknown_region(img: &mut [u8], offset_mb: u64) {
+    for table in [192 * 1024, 256 * 1024] {
+        let t = &mut img[table..table + 65536];
+        t[8..12].copy_from_slice(&3u32.to_le_bytes());
+        let at = 16 + 32 * 2;
+        t[at..at + 16].copy_from_slice(common::guid(0x99).as_bytes());
+        t[at + 16..at + 24].copy_from_slice(&(offset_mb * MB).to_le_bytes());
+        t[at + 24..at + 28].copy_from_slice(&(MB as u32).to_le_bytes());
+        t[4..8].fill(0);
+        let crc = vhdkit::crc32c::checksum(t);
+        t[4..8].copy_from_slice(&crc.to_le_bytes());
+    }
+}
+
+/// 2.5.1 and 2.2.3.2: a block must not lie over another structure. A read must not hand out BAT,
+/// metadata, log or region bytes as disk data, whether or not the caller ran `validate_bat`.
+#[test]
+fn read_refuses_a_block_over_another_structure() {
+    for target in ["BAT", "metadata", "log", "unknown region"] {
+        let mut b = ImageBuilder::new(4 * MB, 1 << 20, 512);
+        let other = b.alloc(&vec![0u8; BS]);
+        let offset_mb = match target {
+            "BAT" => b.bat_offset() / MB,
+            "metadata" => b.metadata_offset() / MB,
+            // A header that names a log with a zero LogGuid: nothing to replay.
+            "log" => b.set_log(&vec![0u8; BS]) / MB,
+            _ => other,
+        };
+        b.log_guid = vhdkit::Guid::ZERO;
+        b.set_payload(1, common::STATE_FULLY_PRESENT, offset_mb);
+        let mut img = b.build();
+        add_unknown_region(&mut img, other);
+        let image = open(&img);
+        let mut buf = [0u8; 512];
+        assert!(
+            matches!(image.read_at(MB, &mut buf), Err(Error::Invalid(_))),
+            "{target}"
+        );
+        // Blocks that are clear of everything still read.
+        image.read_at(0, &mut buf).unwrap();
+        assert!(
+            matches!(image.validate_bat(1 << 20, 1 << 20), Err(Error::Invalid(_))),
+            "{target}"
+        );
+    }
+}
+
+/// The same rule for the sector bitmap block a partially present read consults.
+#[test]
+fn read_refuses_a_sector_bitmap_over_the_metadata_region() {
+    let g = common::guid(0xD2);
+    let locator = common::locator(&[
+        ("parent_linkage", &common::braced(g)),
+        ("relative_path", ".\\p.vhdx"),
+    ]);
+    let mut b = ImageBuilder::new(4 * MB, 1 << 20, 512).differencing(locator);
+    let block = b.present_block(0, |_| 1);
+    b.set_payload(0, common::STATE_PARTIALLY_PRESENT, block);
+    let at = b.metadata_offset() / MB;
+    let index = b.bitmap_index(0);
+    b.set_raw(index, common::STATE_FULLY_PRESENT, at);
+    let img = b.build();
+    let image = open(&img);
+    let mut buf = [0u8; 512];
+    assert!(matches!(image.read_at(0, &mut buf), Err(Error::Invalid(_))));
+}

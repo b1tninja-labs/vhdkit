@@ -160,11 +160,13 @@ impl Header {
     /// * A non-empty log must start after the header section, which is the first 1 MB (2.1, 2.2) and
     ///   must not overlap it ("MUST NOT overlap any other structures", 2.2.2), and its end must not
     ///   overflow.
+    /// * A non-zero `LogGuid` with a zero `LogLength` names a log that is not there: there is no
+    ///   sequence to replay, so the file must not be opened (2.2.2, 2.3.3).
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] for a version this crate does not process, [`Error::Invalid`] for a
-    /// misaligned or overlapping log.
+    /// misaligned or overlapping log, [`Error::Corrupt`] for a `LogGuid` without a log.
     pub fn check_supported(&self) -> Result<(), Error> {
         if self.version != SUPPORTED_VERSION {
             return Err(Error::Unsupported("VHDX version"));
@@ -174,6 +176,9 @@ impl Header {
         }
         if u64::from(self.log_length) % MIB != 0 || self.log_offset % MIB != 0 {
             return Err(Error::Invalid("log offset or length alignment"));
+        }
+        if self.log_length == 0 && !self.log_guid.is_zero() {
+            return Err(Error::Corrupt("no valid log sequence"));
         }
         if self.log_length != 0 {
             if self.log_offset < MIB {
@@ -244,16 +249,25 @@ pub fn select_current(
     }
 }
 
-/// Read both header slots from a source and choose the current one. A slot the source cannot supply
-/// (a file shorter than the slot) counts as invalid, like a bad checksum.
+/// Read both header slots from a source and choose the current one. A slot past the end of a short
+/// file counts as invalid, like a bad checksum. A slot the source holds but cannot deliver does
+/// not: it may be the current one, and taking the other would read the file as it was before the
+/// last header update (possibly without its log).
 ///
 /// # Errors
 ///
-/// [`Error::Corrupt`] when no current header exists.
+/// [`Error::Corrupt`] when no current header exists; [`Error::Source`] or [`Error::Limit`] when the
+/// source reports one for either slot.
 pub fn read_current<S: ByteSource + ?Sized>(source: &S) -> Result<CurrentHeader, Error> {
     let load =
         |offset| read_array::<HEADER_SIZE, S>(source, offset).and_then(|b| Header::parse(&b));
-    select_current(load(HEADER_1_OFFSET), load(HEADER_2_OFFSET))
+    let (first, second) = (load(HEADER_1_OFFSET), load(HEADER_2_OFFSET));
+    for slot in [first, second] {
+        if let Err(e @ (Error::Source | Error::Limit(_))) = slot {
+            return Err(e);
+        }
+    }
+    select_current(first, second)
 }
 
 fn le_u16(b: &[u8], at: usize) -> u16 {

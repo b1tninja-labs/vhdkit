@@ -28,8 +28,24 @@ impl Run {
     }
 }
 
-/// A new empty directory for one test.
-fn dir() -> PathBuf {
+/// A new empty directory for one test, removed when the test ends.
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn dir() -> TempDir {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let d = std::env::temp_dir().join(format!(
         "vhdkit-cli-br-{}-{}",
@@ -38,7 +54,7 @@ fn dir() -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    TempDir(d)
 }
 
 fn put(d: &Path, name: &str, bytes: &[u8]) -> PathBuf {
@@ -155,9 +171,15 @@ fn blocks_caps_the_runs_and_says_so() {
     );
     // Exactly as many runs as the cap is not truncation.
     let r = cli(&["blocks", "--max-runs", "4", s(&p)]);
-    assert!(r.text().ends_with("\"runs\":4,\"covered\":8388608,\"truncated\":false}\n"));
+    assert!(
+        r.text()
+            .ends_with("\"runs\":4,\"covered\":8388608,\"truncated\":false}\n")
+    );
     let r = cli(&["blocks", "--max-runs", "0", s(&p)]);
-    assert!(r.text().ends_with("\"runs\":0,\"covered\":0,\"truncated\":true}\n"));
+    assert!(
+        r.text()
+            .ends_with("\"runs\":0,\"covered\":0,\"truncated\":true}\n")
+    );
 }
 
 #[test]
@@ -224,7 +246,16 @@ fn read_refuses_bad_ranges_and_lengths_over_the_cap() {
     for args in [
         vec!["read", s(&p)],
         vec!["read", "--offset", "0", "--length", "1", s(&p)],
-        vec!["read", "--offset", "x", "--length", "1", "--output", "o", s(&p)],
+        vec![
+            "read",
+            "--offset",
+            "x",
+            "--length",
+            "1",
+            "--output",
+            "o",
+            s(&p),
+        ],
         vec!["read", "--force", "--force", s(&p)],
         vec!["blocks", "--max-runs", "a", s(&p)],
         vec!["blocks", "--force", s(&p)],
@@ -472,7 +503,13 @@ fn with_parent_dir_the_chain_is_read() {
     );
     // An opened parent is an input: never the output.
     let target = parents.join("parent.vhdx");
-    let r = read(&p, 0, 16, s(&target), &["--force", "--parent-dir", s(&parents)]);
+    let r = read(
+        &p,
+        0,
+        16,
+        s(&target),
+        &["--force", "--parent-dir", s(&parents)],
+    );
     assert_error(&r, 4, "usage", "input files");
     assert!(std::fs::read(&target).unwrap() == parent);
 }
@@ -590,7 +627,11 @@ fn a_named_pipe_is_refused_without_connecting() {
         assert_error(&read(&p, 0, 16, &pipe, &["--force"]), 4, "usage", "");
     }
     server.stdin.take().unwrap().write_all(b"\n").unwrap();
-    assert_eq!(lines.next().unwrap().unwrap(), "False", "a client connected");
+    assert_eq!(
+        lines.next().unwrap().unwrap(),
+        "False",
+        "a client connected"
+    );
     server.wait().unwrap();
 }
 
@@ -598,7 +639,8 @@ fn a_named_pipe_is_refused_without_connecting() {
 #[test]
 fn control_and_bidirectional_characters_are_escaped() {
     let d = dir();
-    let hostile = ".\\a\u{1b}[2J\u{9b}31m\u{202e}\u{2066}\u{2028}\u{85}\u{200b}\u{feff}\u{e0041}b.vhdx";
+    let hostile =
+        ".\\a\u{1b}[2J\u{9b}31m\u{202e}\u{2066}\u{2028}\u{85}\u{200b}\u{feff}\u{e0041}b.vhdx";
     let (_, child, _) = family(hostile);
     let p = put(&d, "child.vhdx", &child);
     let r = cli(&["inspect", s(&p)]);
@@ -611,9 +653,7 @@ fn control_and_bidirectional_characters_are_escaped() {
         "{text:?}"
     );
     assert!(
-        text.contains(
-            r"a\u001b[2J\u009b31m\u202e\u2066\u2028\u0085\u200b\ufeff\udb40\udc41b.vhdx"
-        ),
+        text.contains(r"a\u001b[2J\u009b31m\u202e\u2066\u2028\u0085\u200b\ufeff\udb40\udc41b.vhdx"),
         "{text}"
     );
 }

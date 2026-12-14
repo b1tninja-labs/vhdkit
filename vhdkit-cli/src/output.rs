@@ -106,6 +106,10 @@ fn check_existing(path: &Path, opened: &Opened) -> Result<(), Failure> {
     Ok(())
 }
 
+/// How much is written between flushes to disk. Flushing as it goes keeps the last flush short, so
+/// that it cannot outlast the deadline and throw away a complete output.
+const SYNC_EVERY: u64 = 256 << 20;
+
 /// The destination of a `read`.
 pub enum Sink {
     Stdout(File),
@@ -114,6 +118,7 @@ pub enum Sink {
         partial: PathBuf,
         target: PathBuf,
         force: bool,
+        unsynced: u64,
     },
 }
 
@@ -179,15 +184,24 @@ impl Sink {
             partial,
             target,
             force,
+            unsynced: 0,
         })
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), Failure> {
-        let file = match self {
-            Self::Stdout(file) | Self::File { file, .. } => file,
-        };
-        file.write_all(bytes)
-            .map_err(|e| io("cannot write the output", &e))
+        let cannot = |e: std::io::Error| io("cannot write the output", &e);
+        match self {
+            Self::Stdout(file) => file.write_all(bytes).map_err(cannot),
+            Self::File { file, unsynced, .. } => {
+                file.write_all(bytes).map_err(cannot)?;
+                *unsynced += bytes.len() as u64;
+                if *unsynced >= SYNC_EVERY {
+                    file.sync_data().map_err(cannot)?;
+                    *unsynced = 0;
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Give the complete file its name. Without `force` an existing file is never replaced, even one
@@ -198,6 +212,7 @@ impl Sink {
             partial,
             target,
             force,
+            ..
         } = self
         else {
             return Ok(());

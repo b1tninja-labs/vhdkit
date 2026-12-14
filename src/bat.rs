@@ -290,6 +290,9 @@ pub struct BitmapEntry {
 /// A bounded read-ahead over the BAT region: the bytes of at most [`EntryWindow::LEN`] consecutive
 /// entries, refilled from the source when an entry falls outside them. It is allocated on first use
 /// at that fixed size and never grows, whatever the table or the read range.
+///
+/// A window holds bytes of one BAT: use it with one source and one [`Bat`] only. It is keyed on
+/// file offsets, so given another file it would answer with the first one's entries.
 #[derive(Clone, Debug, Default)]
 pub struct EntryWindow {
     start: u64,
@@ -617,7 +620,10 @@ impl Bat {
             let end = start
                 .checked_add(len)
                 .ok_or(Error::Invalid("extent overflows"))?;
-            if len != 0 && blocks.iter().any(|&(o, l)| o < end && start < o + l) {
+            // The blocks are sorted and disjoint, so only the first one ending past `start` can
+            // overlap; a search, not a scan, since there may be thousands of regions.
+            let i = blocks.partition_point(|&(o, l)| o + l <= start);
+            if len != 0 && blocks.get(i).is_some_and(|&(o, _)| o < end) {
                 return Err(Error::Invalid("BAT block overlaps another structure"));
             }
         }

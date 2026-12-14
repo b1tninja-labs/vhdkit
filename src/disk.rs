@@ -25,12 +25,12 @@ use core::fmt;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::bat::{Bat, EntryWindow, Geometry, PayloadState};
+use crate::bat::{Bat, EntryWindow, Geometry, PayloadState, SECTOR_BITMAP_BLOCK_SIZE};
 use crate::header::{self, FileTypeIdentifier, Header};
 use crate::log::{self, Overlay, ReplayLimits};
 use crate::meta::Metadata;
 use crate::parent::{self, Candidate, ChainGuard, ParentLocator};
-use crate::region::{self, Regions};
+use crate::region;
 use crate::source::read_array;
 use crate::{ByteSource, Error, Guid};
 
@@ -164,10 +164,12 @@ pub trait ParentOpener<S> {
 
 /// The structures every open reads, shared by [`Image`] and the bounded inspection.
 pub(crate) struct Structure {
-    pub(crate) regions: Regions,
     pub(crate) meta: Metadata,
     pub(crate) bat: Bat,
     pub(crate) locator: Option<ParentLocator>,
+    /// `(offset, length)` of every region of the table and of the log, sorted by offset. They do
+    /// not overlap ([`region::RegionTable::resolve`] checked), and no block may lie over any.
+    pub(crate) reserved: Vec<(u64, u64)>,
 }
 
 /// Read the region table, the metadata and the BAT description (2.2.3, 2.5, 2.6) from `src`.
@@ -178,6 +180,15 @@ pub(crate) fn read_structure<S: ByteSource + ?Sized>(
     let table = region::read(src)?;
     let log = (header.log_length != 0).then_some((header.log_offset, u64::from(header.log_length)));
     let regions = table.table.resolve(log)?;
+    let mut reserved: Vec<(u64, u64)> = table
+        .table
+        .entries
+        .iter()
+        .map(|e| (e.file_offset, u64::from(e.length)))
+        .chain(log)
+        .filter(|&(_, len)| len != 0)
+        .collect();
+    reserved.sort_unstable();
     let meta = Metadata::read(src, regions.metadata.offset, regions.metadata.length)?;
     let geometry = Geometry::new(
         meta.virtual_disk_size,
@@ -194,10 +205,10 @@ pub(crate) fn read_structure<S: ByteSource + ?Sized>(
     )?;
     let locator = ParentLocator::require(has_parent, meta.parent_locator.as_deref())?;
     Ok(Structure {
-        regions,
         meta,
         bat,
         locator,
+        reserved,
     })
 }
 
@@ -227,7 +238,7 @@ impl<S: ByteSource> ByteSource for Backing<S> {
 pub struct Image<S> {
     backing: Backing<S>,
     header: Header,
-    regions: Regions,
+    reserved: Vec<(u64, u64)>,
     meta: Metadata,
     bat: Bat,
     locator: Option<ParentLocator>,
@@ -250,7 +261,9 @@ impl<S> fmt::Debug for Image<S> {
 
 impl<S: ByteSource> Image<S> {
     /// Open one image. A differencing image opens without its parent; reads that need the parent
-    /// fail until it is supplied through [`open_chain`](Self::open_chain).
+    /// fail until it is supplied through [`open_chain`](Self::open_chain). The entries of its parent
+    /// locator are not checked here, so that the child's own data stays readable when they are bad:
+    /// [`ParentLocator::vhdx`] and `open_chain` check them (2.6.2.6.3).
     ///
     /// ```
     #[doc = include_str!("../docs/tiny_image.txt")]
@@ -300,7 +313,7 @@ impl<S: ByteSource> Image<S> {
         Ok(Self {
             backing,
             header,
-            regions: st.regions,
+            reserved: st.reserved,
             meta: st.meta,
             bat: st.bat,
             locator: st.locator,
@@ -482,19 +495,30 @@ impl<S: ByteSource> Image<S> {
     }
 
     /// Scan the whole BAT for the rules that span entries (2.5.1): unique offsets, no block over
-    /// another block, the BAT region, the metadata region or the log. It is not part of `open`
-    /// because it costs one read per entry; both caps are checked before any work.
+    /// another block, any region of the region table (known or not) or the log. It is not part of
+    /// `open` because it costs one read per entry; both caps are checked before any work. A read
+    /// already refuses a block over a region or the log; only this scan finds two entries that
+    /// share or overlap a block, and entries no read has touched.
     ///
     /// # Errors
     ///
     /// [`Error::Limit`] over a cap, [`Error::Invalid`] for a violation.
     pub fn validate_bat(&self, max_entries: u64, max_tracked: usize) -> Result<(), Error> {
-        let mut others = alloc::vec![(self.regions.metadata.offset, self.regions.metadata.length)];
-        if self.header.log_length != 0 {
-            others.push((self.header.log_offset, u64::from(self.header.log_length)));
-        }
         self.bat
-            .validate_all(&self.backing, &others, max_entries, max_tracked)
+            .validate_all(&self.backing, &self.reserved, max_entries, max_tracked)
+    }
+
+    /// Refuse a block of `len` bytes at `offset` that lies over a region or the log (2.5.1,
+    /// 2.2.3.2): its bytes are a structure of the file, not disk data. `offset + len` is inside the
+    /// file, which the BAT accessor checked.
+    fn check_clear(&self, offset: u64, len: u64) -> Result<(), Error> {
+        let i = self.reserved.partition_point(|&(o, l)| o + l <= offset);
+        match self.reserved.get(i) {
+            Some(&(o, _)) if o < offset + len => {
+                Err(Error::Invalid("BAT block overlaps another structure"))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Plan the read of `len` bytes at virtual `offset`: a lazy iterator of extents that tile the
@@ -619,6 +643,10 @@ impl<S: ByteSource> Image<S> {
         let entry = self
             .bat
             .payload_entry_windowed(&self.backing, block, window)?;
+        // The offset is there only for the states that locate contents in this file.
+        if let Some(offset) = entry.file_offset {
+            self.check_clear(offset, block_size)?;
+        }
         Ok(match entry.state {
             PayloadState::NotPresent if self.has_parent() => Extent::Parent { len },
             PayloadState::NotPresent
@@ -644,6 +672,7 @@ impl<S: ByteSource> Image<S> {
         let bitmap_at = bitmap.file_offset.ok_or(Error::Corrupt(
             "partially present block without a sector bitmap block",
         ))?;
+        self.check_clear(bitmap_at, SECTOR_BITMAP_BLOCK_SIZE)?;
         let first = (pos % geometry.chunk_size()) / sector;
         let skip = pos % sector;
         let sectors = (skip + len).div_ceil(sector);

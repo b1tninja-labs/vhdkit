@@ -1,11 +1,15 @@
 # vhdkit-cli
 
 A child-process front end of `vhdkit::inspect` for a caller that must not load an image parser in its own process (a
-privileged broker looking at an untrusted file). It makes one bounded, read-only inspection of one VHDX file and prints
-one line of JSON. It is a separate crate so the `vhdkit` library keeps `unsafe` forbidden and no I/O. `publish = false`,
-as for the library.
+privileged broker looking at an untrusted file). `inspect` makes one bounded, read-only inspection of one VHDX file and
+prints one line of JSON; `blocks` prints the allocation map of the virtual disk; `read` extracts bytes of the virtual
+disk. Images are only ever opened read-only. It is a separate crate so the `vhdkit` library
+keeps `unsafe` forbidden and no I/O. Both crates are publishable.
 
 ## Contract
+
+The three commands are `inspect`, `blocks` and `read`. This section, up to "`blocks`", is about `inspect`; the exit
+codes, the error line and the option rules hold for all three.
 
     vhdkit-cli inspect [--max-bytes N] [--max-entries N] <path>
 
@@ -18,6 +22,9 @@ as for the library.
 - The file is opened read-only, with share mode read, write and delete on Windows (it never blocks a running host), and
   by positioned reads. It is never written, no parent is followed, no other file is opened and there is no network.
   A path that is not a regular file is an `io` error.
+- On Windows a path in a device namespace (`\\.\`, `\\?\GLOBALROOT`, `\??\`, a `pipe` share, `NUL`, `CON` and so on,
+  also as the target of a link) is refused **before any call opens it**: opening a named pipe, even to read its
+  metadata, connects to the pipe server, which may then impersonate the caller.
 - A panic is caught and reported as `invalid` with the message `internal error` (stderr says `vhdkit-cli: internal
   error`). An internal 60 second deadline ends the process with an `io` error, `internal deadline exceeded`, if the
   work somehow outlasts it; the work is bounded by `--max-bytes`, so this is a backstop.
@@ -53,7 +60,9 @@ as for the library.
 | `parent_linkage2` | string or `null` | GUID text; `null` when absent |
 | `bytes_read` | number | bytes the library asked of the file; never above `--max-bytes` |
 
-Strings are JSON-escaped; control characters and 0x7f are written as `\u00xx`.
+Strings are JSON-escaped. C0 and C1 controls, DEL, the line and paragraph separators, bidirectional controls,
+zero-width characters, the byte order mark and tag characters are written as `\uxxxx`, so a string from an image can
+neither drive a terminal, reorder a line nor split it.
 
 ### Error line
 
@@ -61,6 +70,66 @@ Strings are JSON-escaped; control characters and 0x7f are written as `\u00xx`.
 
 The message names a structure or a failure (`truncated image`, `bytes read over the limit`, `a path is required`,
 `cannot open the file: <OS error kind>`), never file contents.
+
+### `blocks`
+
+    vhdkit-cli blocks [--max-runs N] [--parent-dir DIR] <path>
+
+JSON lines on stdout, one object a line. The first is the disk, then one per run in virtual disk order, then `end`:
+
+    {"ok":true,"type":"disk","virtual_size":8388608,"block_size":1048576,"logical_sector_size":512,"differencing":false,"parents_opened":0}
+    {"type":"file","offset":0,"length":2097152,"depth":0}
+    {"type":"zero","offset":2097152,"length":6291456}
+    {"type":"end","runs":2,"covered":8388608,"truncated":false}
+
+- `zero`: reads as zeros. `file`: stored in the image `depth` steps up the chain (0 is `<path>` itself). `parent`: a
+  differencing image defers to a parent that was not opened (no `--parent-dir`).
+- Adjacent runs of one kind (and one depth) are merged, so a run says nothing about where its bytes sit in the file.
+- At most `--max-runs` runs (default 65536) are written. If there are more, `truncated` is `true` and `covered` says
+  how many bytes from offset 0 the written runs account for.
+- **The map is complete only if the last line is `"type":"end"`.** A failure part way ends the output with the error
+  line instead; the exit code says which.
+- The 60 second deadline is for the whole run.
+
+### `read`
+
+    vhdkit-cli read --offset N --length N --output FILE|- [--force] [--max-length N] [--parent-dir DIR] <path>
+
+Copies `length` bytes at virtual `offset` in 1 MiB pieces. Offsets and lengths are decimal byte counts and need no
+alignment. On success with a file, stdout is `{"ok":true,"offset":N,"length":N}`. With `--output -`, stdout holds
+**only the bytes of the disk**; the error line goes to stderr, and a failure part way leaves a short stream, so check
+the exit code. A terminal is refused as stdout.
+
+- `--max-length N`: the cap on `--length`, default 1 GiB; a longer request is a `limit` error before anything is opened.
+- The output is written as `FILE.partial-<pid>` beside `FILE` and renamed when complete. A failure, a panic or the
+  deadline removes the partial file; a killed process leaves it, under that name, never as `FILE`. On Unix it is
+  created with mode 0600.
+- An existing `FILE` is refused without `--force`, and is replaced, never written into. A directory, link, device or
+  pipe is refused even with `--force`, as are (Windows) a `:` in the name (a stream of another file) and a trailing dot
+  or space.
+- The output may not be the image or an opened parent, whatever it is called. Unix compares device and inode. Windows
+  has no file identity in safe std, so the existing output is opened sharing nothing, which fails for any file this run
+  (or any other process) holds open. A redirected stdout onto an input (`>>`) is refused too; on Windows that check
+  also refuses stdout to a file while another process is writing the image. `>` onto the image truncates it in the
+  shell before this program starts and cannot be prevented.
+- For a differencing image read without `--parent-dir`, a range that needs the parent is refused before any output
+  exists, and `--force` never replaces a VHDX file (it might be a parent this run never looked for).
+- The deadline is 60 seconds **without progress**, not in total.
+- An image whose log needs replaying is refused (`unsupported log replay required`), by `blocks` too.
+- An image that is being written while it is read (a running machine) can give an inconsistent copy. Nothing detects it.
+
+### Parents: `--parent-dir`
+
+Without it no parent is opened. With it, the whole chain is opened, and each parent must be a file **directly inside
+DIR** named by the final component of one of the image's parent paths (`relative_path`, `volume_path`,
+`absolute_win32_path`, in that order). The rest of the path is ignored, so `..`, absolute and UNC paths are never
+followed; a name that is `..`, holds `:` or control characters, or (Windows) ends in a dot or space is not used; a
+parent that is a link is refused. The library checks the parent's `data_write_guid` against the linkage and the sector
+size, and caps the chain at 64. As the linkage cannot tell members of one Windows-written family apart (see below), DIR
+should hold only the parents you mean. A parent not found is an `io` error.
+
+For `blocks` and `read`, a range outside the virtual disk and a missing option are `usage` errors, and a parent needed
+but not allowed is `usage`.
 
 ### GUID text
 
@@ -92,7 +161,7 @@ entries in file order (`parent_linkage`, `absolute_win32_path`, `relative_path`,
 
 ### What a caller must do with the parent paths
 
-The paths are the writer's text, never opened by this tool, and they are untrusted:
+The paths are the writer's text, never opened as written by this tool, and they are untrusted:
 
 - `relative_path` is relative to the **directory of the child file**, not to the caller's working directory; it uses
   `\` separators and may contain `..`. Resolve it against the child's directory and confine the result.
@@ -113,7 +182,9 @@ Run from this directory:
     cargo test
 
 `tests/cli.rs` runs the binary as a child process over derived images and checks the contract above, including that the
-file is not modified and a truncation and bit-flip sweep through the process boundary. Minimum supported Rust version
+file is not modified and a truncation and bit-flip sweep through the process boundary. `tests/blocks_read.rs` covers
+`blocks` and `read`: partial outputs, the input-as-output refusals, hostile parent names, escaping and, on Windows,
+that no spelling of a named pipe connects to it (it starts a PowerShell pipe server). Minimum supported Rust version
 1.85.
 
 ## Platforms

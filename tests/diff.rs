@@ -413,3 +413,62 @@ fn a_read_over_many_parent_extents_does_not_reread_the_bat_window_per_extent() {
     }
     assert!(buf[1024..1536].iter().all(|&x| x == 0));
 }
+
+/// The chain budget is charged by every file in turn: a three-file chain whose budget is one byte
+/// short fails on the last file, which only happens if the middle file's charge was counted.
+#[test]
+fn chain_overlay_budget_counts_the_middle_of_a_three_file_chain() {
+    let mut grand = ImageBuilder::new(4 * MB, 1 << 20, 512);
+    grand.data_write = common::guid(0x40);
+    grand.file_write = common::guid(0x43);
+    let mut middle = ImageBuilder::new(4 * MB, 1 << 20, 512).differencing(locator(&[
+        ("parent_linkage", &braced(common::guid(0x40))),
+        ("relative_path", "grand.vhdx"),
+    ]));
+    middle.data_write = common::guid(0x41);
+    middle.file_write = common::guid(0x42);
+    let grand_img = logged(grand);
+    let middle_img = logged(middle);
+    let top_img = logged(child(common::guid(0x41)));
+    let one = 4096 + vhdkit::log::WRITE_OVERHEAD;
+    let replay = OpenOptions::new().with_log_replay(true);
+    let open = |o: &OpenOptions| {
+        let mut opener = PathOpener::new(vec![
+            ("parent.vhdx", middle_img.as_slice()),
+            ("grand.vhdx", grand_img.as_slice()),
+        ]);
+        Image::open_chain(top_img.as_slice(), o, &mut opener).err()
+    };
+    assert_eq!(open(&replay), None);
+    assert_eq!(open(&replay.with_chain_overlay_budget(3 * one)), None);
+    assert_eq!(
+        open(&replay.with_chain_overlay_budget(3 * one - 1)),
+        Some(Error::Limit("log overlay"))
+    );
+}
+
+/// A parent whose virtual size is not a whole number of the child's blocks: the parent extent of a
+/// not-present child block stops at the parent's end and the rest of the block is zeros.
+#[test]
+fn a_parent_extent_stops_at_the_parents_end_inside_a_block() {
+    let mut parent = ImageBuilder::new(2 * MB + 4096, 1 << 20, 512);
+    parent.data_write = common::guid(0x30);
+    parent.disk_id = common::guid(0x31);
+    parent.file_write = parent.disk_id;
+    let parent_img = parent.build();
+    let child_img = child(common::guid(0x30)).build();
+    let mut opener = PathOpener::new(vec![("parent.vhdx", parent_img.as_slice())]);
+    let image = Image::open_chain(child_img.as_slice(), &OpenOptions::new(), &mut opener).unwrap();
+    // Block 2 of the child covers 2 MB to 3 MB; the parent ends 4096 bytes into it.
+    assert_eq!(
+        plan(&image, 2 * MB, 8192),
+        [Extent::Parent { len: 4096 }, Extent::Zero { len: 4096 }]
+    );
+    assert_eq!(
+        plan(&image, 2 * MB, MB),
+        [
+            Extent::Parent { len: 4096 },
+            Extent::Zero { len: MB - 4096 }
+        ]
+    );
+}

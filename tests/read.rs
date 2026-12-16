@@ -438,6 +438,45 @@ fn unreadable_header_slot_is_not_replaced_by_the_other() {
     }
 }
 
+/// A source whose reads starting at `bad` fail with `error`.
+struct FailingWith<'a> {
+    bytes: &'a [u8],
+    bad: u64,
+    error: Error,
+}
+
+impl vhdkit::ByteSource for FailingWith<'_> {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        if offset == self.bad {
+            return Err(self.error);
+        }
+        vhdkit::ByteSource::read_at(self.bytes, offset, buf)
+    }
+}
+
+/// A source that stops a read over a limit it enforces (a byte budget, say) is not saying the header
+/// slot is invalid: the other slot must not take its place, whatever the slot's content.
+#[test]
+fn a_limit_error_from_a_header_slot_is_not_replaced_by_the_other() {
+    let img = ImageBuilder::new(4 * MB, 1 << 20, 512).build();
+    for bad in [64 * 1024, 128 * 1024] {
+        let source = FailingWith {
+            bytes: &img,
+            bad,
+            error: Error::Limit("test budget"),
+        };
+        assert_eq!(
+            Image::open(source, &OpenOptions::new()).map(|_| ()),
+            Err(Error::Limit("test budget")),
+            "slot at {bad}"
+        );
+    }
+}
+
 /// A non-zero `LogGuid` says the log is not empty (2.2.2); with no log there is no sequence to
 /// replay, and 2.3.3 says such a file must not be opened.
 #[test]
@@ -517,4 +556,53 @@ fn read_refuses_a_sector_bitmap_over_the_metadata_region() {
     let image = open(&img);
     let mut buf = [0u8; 512];
     assert!(matches!(image.read_at(0, &mut buf), Err(Error::Invalid(_))));
+}
+
+/// `Image::open` reads the file type identifier (2.2.1): a file that does not start with "vhdxfile"
+/// is refused whatever else it holds.
+#[test]
+fn open_refuses_a_file_without_the_file_type_identifier() {
+    let mut img = ImageBuilder::new(4 * MB, 1 << 20, 512).build();
+    img[0..8].copy_from_slice(b"vhdxfilf");
+    assert!(matches!(
+        Image::open(&img[..], &OpenOptions::new()),
+        Err(Error::Invalid(_))
+    ));
+}
+
+/// The size cap is on the file's length: a file of exactly the cap opens, one byte more does not.
+#[test]
+fn open_enforces_the_file_size_cap_exactly() {
+    let img = ImageBuilder::new(4 * MB, 1 << 20, 512).build();
+    let len = img.len() as u64;
+    assert!(Image::open(&img[..], &OpenOptions::new().with_max_file_len(len)).is_ok());
+    assert_eq!(
+        Image::open(&img[..], &OpenOptions::new().with_max_file_len(len - 1)).map(|_| ()),
+        Err(Error::Limit("image size"))
+    );
+}
+
+/// A zero-length optional region (allowed by 2.2.3.2) lying inside a block is nothing the block can
+/// overlap, so the block still reads.
+#[test]
+fn a_zero_length_region_inside_a_block_does_not_refuse_the_read() {
+    let mut b = ImageBuilder::new(8 * MB, 2 << 20, 512);
+    let block = b.alloc(&vec![0x5Au8; 2 * BS]);
+    b.set_payload(0, common::STATE_FULLY_PRESENT, block);
+    let mut img = b.build();
+    for table in [192 * 1024, 256 * 1024] {
+        let t = &mut img[table..table + 65536];
+        t[8..12].copy_from_slice(&3u32.to_le_bytes());
+        let at = 16 + 32 * 2;
+        t[at..at + 16].copy_from_slice(common::guid(0x99).as_bytes());
+        t[at + 16..at + 24].copy_from_slice(&((block + 1) * MB).to_le_bytes());
+        t[at + 24..at + 28].copy_from_slice(&0u32.to_le_bytes());
+        t[4..8].fill(0);
+        let crc = vhdkit::crc32c::checksum(t);
+        t[4..8].copy_from_slice(&crc.to_le_bytes());
+    }
+    let image = open(&img);
+    let mut buf = [0u8; 16];
+    image.read_at(MB, &mut buf).unwrap();
+    assert_eq!(buf, [0x5A; 16]);
 }

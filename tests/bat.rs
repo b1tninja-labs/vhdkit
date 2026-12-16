@@ -538,3 +538,145 @@ fn entry_past_the_table_is_refused() {
         Ok(SectorBitmapState::NotPresent)
     );
 }
+
+/// A bitmap block is 1 MiB: with a file that does not end on a megabyte, a block that starts inside
+/// the file but runs past its end is refused (a one-byte check would let it through).
+#[test]
+fn a_bitmap_block_running_past_an_unaligned_file_end_is_refused() {
+    let mut img = Img::new();
+    img.len = FILE_LEN + 4096;
+    img.set(2048, 6, FILE_LEN / MIB);
+    assert_eq!(
+        bat(&img, true).bitmap_entry(&img, 0),
+        Err(Error::Invalid("BAT offset past the end of the file"))
+    );
+    // The same for a payload block, which is `BLOCK` long.
+    let mut img = Img::new();
+    img.len = FILE_LEN + 4096;
+    img.set(0, 6, FILE_LEN / MIB - 1);
+    assert_eq!(
+        bat(&img, false).payload_entry(&img, 0),
+        Err(Error::Invalid("BAT offset past the end of the file"))
+    );
+}
+
+/// The BAT region may end exactly where the file ends, and not one byte after.
+#[test]
+fn the_bat_region_may_end_at_the_end_of_the_file() {
+    let g = geometry();
+    assert!(Bat::new(g, false, BAT_OFFSET, BAT_LEN, BAT_OFFSET + BAT_LEN).is_ok());
+    assert_eq!(
+        Bat::new(g, false, BAT_OFFSET, BAT_LEN, BAT_OFFSET + BAT_LEN - 1),
+        Err(Error::Invalid("BAT region outside the file"))
+    );
+    // And it cannot start in the header section.
+    assert_eq!(
+        Bat::new(g, false, MIB - 1, BAT_LEN, FILE_LEN),
+        Err(Error::Invalid("BAT region outside the file"))
+    );
+}
+
+/// `validate_all` checks the other structures only when they have a length: a zero-length one that
+/// falls inside a block is nothing to overlap.
+#[test]
+fn a_zero_length_other_structure_overlaps_nothing() {
+    let mut img = Img::new();
+    img.set(0, 6, 4);
+    let b = bat(&img, false);
+    b.validate_all(&img, &[(5 * MIB, 0)], 100, 100).unwrap();
+    assert!(b.validate_all(&img, &[(5 * MIB, 1)], 100, 100).is_err());
+}
+
+/// A zero-filled source of `len` bytes that refuses reads past its end and remembers the longest read.
+struct Zeros {
+    len: u64,
+    longest: std::cell::Cell<usize>,
+}
+
+impl ByteSource for Zeros {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.longest.set(self.longest.get().max(buf.len()));
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|e| e > self.len)
+        {
+            return Err(Error::Truncated);
+        }
+        buf.fill(0);
+        Ok(())
+    }
+}
+
+/// The entry window: a 1 TiB dynamic disk of 1 MiB blocks has 1,048,831 BAT entries (8.4 MB).
+fn big_bat() -> (Bat, Zeros) {
+    let g = Geometry::new(1 << 40, 1 << 20, 512).unwrap();
+    assert_eq!(g.total_entries(false), 1_048_831);
+    let region = g.total_entries(false) * 8;
+    let src = Zeros {
+        len: MIB + region,
+        longest: std::cell::Cell::new(0),
+    };
+    (Bat::new(g, false, MIB, region, src.len).unwrap(), src)
+}
+
+#[test]
+fn the_entry_window_serves_a_read_before_its_start() {
+    use vhdkit::bat::EntryWindow;
+    let (b, src) = big_bat();
+    let mut w = EntryWindow::new();
+    // Load a window far from the start, then ask for an earlier entry: it must reload, not index
+    // backwards into the held bytes.
+    assert_eq!(
+        b.payload_entry_windowed(&src, 50_000, &mut w)
+            .unwrap()
+            .state,
+        PayloadState::NotPresent
+    );
+    assert_eq!(
+        b.payload_entry_windowed(&src, 3, &mut w).unwrap(),
+        b.payload_entry(&src, 3).unwrap()
+    );
+}
+
+#[test]
+fn the_entry_window_never_reads_past_the_region_or_over_64_kb() {
+    use vhdkit::bat::EntryWindow;
+    let (b, src) = big_bat();
+    // The last payload entry: the window must stop at the end of the BAT region (which is the end of
+    // this source), not run a full window past it.
+    let last = b.geometry().payload_blocks() - 1;
+    let mut w = EntryWindow::new();
+    b.payload_entry_windowed(&src, last, &mut w).unwrap();
+    // A window sized for every entry is still one window long.
+    let mut w = EntryWindow::for_entries(1 << 21);
+    src.longest.set(0);
+    b.payload_entry_windowed(&src, 0, &mut w).unwrap();
+    assert_eq!(src.longest.get(), 64 * 1024);
+}
+
+/// `validate_all` visits every payload entry of a full chunk, including the last one before the
+/// bitmap entry (index 2047 at ratio 2048), and the bitmap entry itself at index 2048.
+#[test]
+fn validate_all_reaches_the_last_payload_entry_of_a_chunk() {
+    let g = Geometry::new(2048 * BLOCK, u32::try_from(BLOCK).unwrap(), 512).unwrap();
+    assert_eq!((g.chunk_ratio(), g.payload_blocks()), (2048, 2048));
+    let mut img = Img::new();
+    // Block 2047 in a reserved state (4).
+    img.set(2047, 4, 0);
+    let b = Bat::new(g, true, BAT_OFFSET, BAT_LEN, img.len).unwrap();
+    assert_eq!(
+        b.validate_all(&img, &[], 5000, 100),
+        Err(Error::Invalid("reserved payload block state"))
+    );
+    // A reserved state in the bitmap entry is refused too.
+    let mut img = Img::new();
+    img.set(2048, 4, 0);
+    let b = Bat::new(g, true, BAT_OFFSET, BAT_LEN, img.len).unwrap();
+    assert_eq!(
+        b.validate_all(&img, &[], 5000, 100),
+        Err(Error::Invalid("reserved sector bitmap block state"))
+    );
+}

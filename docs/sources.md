@@ -376,3 +376,26 @@ a few dozen bytes of BAT; an entry outside the window refills, so correctness is
 `diff::a_read_over_many_parent_extents_does_not_reread_the_bat_window_per_extent` (it requested 67,862,720 bytes before
 the change). The fuzzer's temporary allowance for this is removed, so the Windows-layout tests run under the original
 byte bound.
+
+## End-to-end read of a registry hive from a real image (2026-12-16)
+
+The old goal behind ROADMAP `vhdx.consumer` (a registry hive read out of a real VM image) was done once by hand, read-only,
+on the Windows Server 2025 Datacenter evaluation VHDX named in "Windows-written images" (11.7 GB, 64 GiB virtual, GPT).
+The chain was `vhdkit` (virtual disk), `diskkit-vhdx-cli` (GPT: three partitions, an NTFS volume of 68,375,426,560 bytes
+at byte 343,998,464), `ntfskit-cli` with its `image` feature (listing of `\Windows\System32\config`, extraction of the
+`SYSTEM` hive only; `SAM`, `SECURITY` and `\Users` were not touched) and `winhive` (the Python hive reader).
+
+- The extracted file is 10,485,760 bytes, SHA-256 `e3b32ab1443cddde997ae7260870dd90f6cce3776e448e843faa8d84dcb110d9`
+  (checked again from the file), and starts with `regf`.
+- An independent read gave the same bytes: `vhdkit-cli read` fetched MFT records 0 and 52563, their data runs were
+  parsed by a scratch script outside every repository, and the one run (LCN 1,661,084, 2,560 clusters) hashed to the
+  same SHA-256 and size.
+- Base block (parsed separately from `winhive`): primary, direct format, sequence numbers 70 and 70, version 1.5, root cell
+  0x20, hive bins size 10,395,648, checksum valid. `winhive`'s `read_base` accepts it, and `named_value` read
+  `ControlSet001\Control\ComputerName\ComputerName` (UTF-16LE `MINWINPC`) and `Select\Current`.
+- `winhive` returns raw bytes only: no value type, no key or value enumeration. The volatile `ActiveComputerName` key is
+  not in an offline hive.
+
+This is evidence for the chain, not the row: `vhdx.consumer` asks for an integration test in the consumer's repository
+(`winhive`), and no such test exists. The hive file is Microsoft evaluation content kept under `M:\fixtures\generated\`,
+outside every repository.

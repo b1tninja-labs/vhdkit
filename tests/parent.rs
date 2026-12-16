@@ -154,7 +154,41 @@ fn duplicate_keys_rejected() {
     assert!(matches!(err(ParentLocator::parse(&b)), Error::Invalid(_)));
     // Keys are case sensitive: a different case is a different key.
     let b = item(&[("parent_linkage", LINK), ("Parent_Linkage", LINK2)]);
-    assert_eq!(ParentLocator::parse(&b).unwrap().entries().len(), 2);
+    let l = ParentLocator::parse(&b).unwrap();
+    assert_eq!(l.entries().len(), 2);
+    // Lookup is case sensitive too: each spelling finds its own entry, a third finds none.
+    assert_eq!(l.get("parent_linkage"), Some(LINK));
+    assert_eq!(l.get("Parent_Linkage"), Some(LINK2));
+    assert_eq!(l.get("PARENT_LINKAGE"), None);
+}
+
+/// A zero offset is refused whatever the length, even when the bytes it would point at (the start
+/// of the item, here the locator type GUID) would decode as a string.
+#[test]
+fn a_zero_offset_is_refused_even_when_the_bytes_there_would_decode() {
+    let base = item(&[("parent_linkage", LINK)]);
+    // Key offset 0, key length 4: the first four bytes of the type GUID are two valid UTF-16 units.
+    let mut b = base.clone();
+    b[20..24].fill(0);
+    b[28..30].copy_from_slice(&4u16.to_le_bytes());
+    assert!(matches!(err(ParentLocator::parse(&b)), Error::Invalid(_)));
+    // The same for the value.
+    let mut b = base.clone();
+    b[24..28].fill(0);
+    b[30..32].copy_from_slice(&4u16.to_le_bytes());
+    assert!(matches!(err(ParentLocator::parse(&b)), Error::Invalid(_)));
+}
+
+/// A locator of a header and no entries is a whole item (the table ends where the item does).
+#[test]
+fn an_item_that_is_only_a_header_is_a_locator_with_no_entries() {
+    let b = item(&[]);
+    assert_eq!(b.len(), 20);
+    assert_eq!(ParentLocator::parse(&b).unwrap().entries(), []);
+    // The same header claiming one entry is refused.
+    let mut b = b;
+    b[18] = 1;
+    assert!(matches!(err(ParentLocator::parse(&b)), Error::Invalid(_)));
 }
 
 #[test]

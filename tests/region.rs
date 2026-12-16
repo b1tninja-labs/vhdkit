@@ -274,6 +274,25 @@ fn second_copy_used_when_first_is_bad() {
     assert!(!r.other_valid && !r.copies_agree);
 }
 
+/// The tests above place the tables with the crate's own constants; this one places them at the
+/// literal offsets of 2.2 (192 KB and 256 KB), so a constant that drifted would not follow the
+/// test along.
+#[test]
+fn the_tables_are_at_192_kb_and_256_kb() {
+    assert_eq!(TABLE_1_OFFSET, 192 * 1024);
+    assert_eq!(TABLE_2_OFFSET, 256 * 1024);
+    let a = build(&good());
+    let mut only_second = vec![0u8; usize::try_from(MIB).unwrap()];
+    only_second[262_144..262_144 + TABLE_SIZE].copy_from_slice(&a);
+    let r = read(&only_second[..]).unwrap();
+    assert_eq!(r.slot, TableSlot::Second);
+    let mut only_first = vec![0u8; usize::try_from(MIB).unwrap()];
+    only_first[196_608..196_608 + TABLE_SIZE].copy_from_slice(&a);
+    let r = read(&only_first[..]).unwrap();
+    assert_eq!(r.slot, TableSlot::First);
+    assert!(!r.other_valid);
+}
+
 #[test]
 fn entry_count_over_2047_in_both_copies_is_corrupt_not_a_limit() {
     // 2.2.3.1: EntryCount "MUST be less than or equal to 2,047", so a larger count is an invalid

@@ -64,6 +64,12 @@ fn zero_guid_is_zero() {
     assert!(Guid::ZERO.is_zero());
     assert!(Guid::from_bytes([0; 16]).is_zero());
     assert!(!Guid::REGION_BAT.is_zero());
+    // A GUID is zero only when every one of its 16 bytes is: a non-zero byte anywhere counts.
+    for at in 0..16 {
+        let mut bytes = [0u8; 16];
+        bytes[at] = 1;
+        assert!(!Guid::from_bytes(bytes).is_zero(), "byte {at}");
+    }
 }
 
 #[test]

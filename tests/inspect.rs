@@ -48,6 +48,24 @@ fn reports_the_geometry_and_identity() {
     assert!(r.bytes_read < 400 * 1024, "{} bytes read", r.bytes_read);
 }
 
+/// A differencing image's payload entries are not scanned (its type is known from `HasParent`).
+#[test]
+fn a_differencing_image_scans_no_entries() {
+    let img = ImageBuilder::new(4 * MB, 1 << 20, 512)
+        .differencing(locator(&[
+            ("parent_linkage", &braced(common::guid(1))),
+            ("relative_path", "p.vhdx"),
+        ]))
+        .build();
+    let r = inspect(img.as_slice(), Limits::default()).unwrap();
+    assert_eq!(r.disk_type, DiskType::Differencing);
+    assert_eq!(r.entries_scanned, 0);
+    // A dynamic image of the same size scans its four payload entries.
+    let dynamic = ImageBuilder::new(4 * MB, 1 << 20, 512).build();
+    let r = inspect(dynamic.as_slice(), Limits::default()).unwrap();
+    assert_eq!(r.entries_scanned, 4);
+}
+
 #[test]
 fn disk_type_from_the_flags_and_the_block_states() {
     let run = |img: &[u8], limits| inspect(img, limits).unwrap().disk_type;

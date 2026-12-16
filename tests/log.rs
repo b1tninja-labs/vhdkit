@@ -911,3 +911,107 @@ fn long_invalid_run_is_scanned_in_linear_time() {
     let took = start.elapsed();
     assert!(took.as_secs() < 10, "{took:?}");
 }
+
+// ---- limits and error paths the sequence tests above do not reach ----
+
+/// The replayed length is capped on its own, not only per write: a source longer than the cap, or a
+/// `LastFileOffset` past it, is a limit even when the entry has no descriptors at all.
+#[test]
+fn the_replayed_length_is_capped_with_no_writes_at_all() {
+    let h = header(guid(7));
+    let mut e = E::new(1, 0, vec![]);
+    e.last = 8 * MIB;
+    let img = image_with(&[(0, e)]);
+    let capped = |cap| replay(&img[..], &h, ReplayLimits::new().with_max_file_len(cap));
+    assert_eq!(
+        capped(6 * MIB).map(|_| ()),
+        Err(Error::Limit("replayed file length"))
+    );
+    assert_eq!(capped(8 * MIB).unwrap().unwrap().virtual_len(), 8 * MIB);
+    // The base itself (4 MiB) is over a 2 MiB cap.
+    let img = image_with(&[(0, E::new(1, 0, vec![]))]);
+    assert_eq!(
+        replay(&img[..], &h, ReplayLimits::new().with_max_file_len(2 * MIB)).map(|_| ()),
+        Err(Error::Limit("replayed file length"))
+    );
+}
+
+/// A data sector must carry the signature "data" (2.3.1.4), even when its sequence number and the
+/// entry checksum (recomputed here over the altered bytes) are right.
+#[test]
+fn a_data_sector_without_the_data_signature_invalidates_the_entry() {
+    let mut b = build(&E::new(1, 0, vec![data_at(3 * MIB, 1)]));
+    assert_eq!(&b[4096..4100], b"data");
+    b[4096..4100].copy_from_slice(b"datb");
+    b[4..8].fill(0);
+    let crc = checksum(&b);
+    b[4..8].copy_from_slice(&crc.to_le_bytes());
+    let mut img = vec![0u8; IMAGE_LEN];
+    put(&mut img, 0, &b);
+    assert!(matches!(
+        run(&img, &header(guid(7))),
+        Err(Error::Corrupt(_))
+    ));
+}
+
+/// A source that fails any read covering byte `bad` with `error`.
+struct Flaky<'a> {
+    bytes: &'a [u8],
+    bad: u64,
+    error: Error,
+}
+
+impl ByteSource for Flaky<'_> {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        if offset <= self.bad && self.bad < offset + buf.len() as u64 {
+            return Err(self.error);
+        }
+        self.bytes.read_at(offset, buf)
+    }
+}
+
+/// A read that fails while the log is scanned is the source's failure, not an invalid entry: the
+/// scan must report it, whichever kind of error the source gives, and not fall back to "no valid
+/// sequence".
+#[test]
+fn source_errors_during_the_scan_are_reported_not_swallowed() {
+    let img = image_with(&[(0, E::new(1, 0, vec![data_at(3 * MIB, 1)]))]);
+    let h = header(guid(7));
+    for error in [Error::Truncated, Error::Limit("test"), Error::Source] {
+        let src = Flaky {
+            bytes: &img,
+            bad: (LOG_OFF + 5 * 4096) as u64,
+            error,
+        };
+        assert_eq!(
+            replay(&src, &h, ReplayLimits::default()).map(|_| ()),
+            Err(error)
+        );
+    }
+}
+
+/// The buffer a read is given is wholly overwritten: the part past the base file's end, which only
+/// the overlay's length reaches, reads as zeros whatever the buffer held.
+#[test]
+fn reads_past_the_base_overwrite_the_whole_buffer() {
+    let mut e = E::new(1, 0, vec![data_at(6 * MIB, 4)]);
+    e.last = 8 * MIB;
+    let img = image_with(&[(0, e)]);
+    let ov = run(&img, &header(guid(7))).unwrap().unwrap();
+    let over = ov.over(&img[..]);
+    let mut buf = vec![0xFFu8; 4096];
+    over.read_at(7 * MIB, &mut buf).unwrap();
+    assert_eq!(buf, vec![0u8; 4096]);
+    let mut buf = vec![0xFFu8; 16];
+    over.read_at(IMAGE_LEN as u64 - 8, &mut buf).unwrap();
+    assert_eq!(buf, vec![0u8; 16]);
+}
+
+/// The default overlay cap is the documented 64 MiB (it is what a caller gets without asking).
+#[test]
+fn the_default_overlay_cap_is_64_mib() {
+    assert_eq!(ReplayLimits::default().overlay_cap(), 64 * MIB);
+}

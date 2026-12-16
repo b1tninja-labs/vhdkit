@@ -155,7 +155,13 @@ fn reserved_fields_must_be_zero() {
     r[8] = 1;
     assert!(open(&r).is_err());
     let mut r = region(&known_items(), mib());
+    r[9] = 1; // the second byte of Reserved, before EntryCount
+    assert!(open(&r).is_err());
+    let mut r = region(&known_items(), mib());
     r[12] = 1; // Reserved2 of the header
+    assert!(open(&r).is_err());
+    let mut r = region(&known_items(), mib());
+    r[31] = 1; // the last byte of Reserved2
     assert!(open(&r).is_err());
     let mut r = region(&known_items(), mib());
     r[32 + 24] |= 0x08; // a reserved flag bit of entry 0
@@ -175,6 +181,19 @@ fn entry_count_over_2047_rejected() {
     );
     t[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
     assert!(MetadataTable::parse(&t).is_err());
+}
+
+/// The cap is the specification's literal 2,047, not whatever the crate's constant says.
+#[test]
+fn entry_count_of_2048_is_rejected() {
+    assert_eq!(MAX_TABLE_ENTRIES, 2047);
+    let mut t = table(&[]);
+    t[10..12].copy_from_slice(&2048u16.to_le_bytes());
+    assert_eq!(
+        MetadataTable::parse(&t),
+        Err(Error::Limit("metadata table entries"))
+    );
+    assert!(open(&t).is_err());
 }
 
 #[test]
@@ -208,6 +227,24 @@ fn item_outside_region_rejected() {
     );
     // With the full region it is inside.
     assert!(Metadata::read(&r[..], 0, r.len() as u64).is_ok());
+}
+
+/// An item may end exactly where the region ends (2.6.1.2: wholly inside the region).
+#[test]
+fn item_ending_exactly_at_the_region_end_is_accepted() {
+    let items = known_items();
+    let end = items
+        .iter()
+        .map(|i| i.offset as usize + i.data.len())
+        .max()
+        .unwrap();
+    let r = region(&items, mib());
+    assert!(Metadata::read(&r[..end], 0, end as u64).is_ok());
+    // One byte shorter and the last item sticks out.
+    assert_eq!(
+        Metadata::read(&r[..end], 0, end as u64 - 1),
+        Err(Error::Invalid("metadata item outside the region"))
+    );
 }
 
 #[test]
@@ -332,6 +369,59 @@ fn unknown_required_item_refuses_open() {
         open(&region(&items, mib())),
         Err(Error::Unsupported("required metadata item"))
     );
+}
+
+/// The flag bits are the literal ones of 2.6.1.2 (`IsUser` 1, `IsVirtualDisk` 2, `IsRequired` 4), not
+/// whatever the crate's constants say, and an unknown item is refused by `IsRequired` alone.
+#[test]
+fn the_flag_bits_are_the_specifications() {
+    assert_eq!(
+        (FLAG_IS_USER, FLAG_IS_VIRTUAL_DISK, FLAG_IS_REQUIRED),
+        (1, 2, 4)
+    );
+    let with_flags = |flags: u32| {
+        let mut items = known_items();
+        items.push(Item {
+            id: Guid::from_bytes([7; 16]),
+            offset: 0x7_0000,
+            data: vec![0; 4],
+            flags,
+        });
+        open(&region(&items, mib()))
+    };
+    assert_eq!(
+        with_flags(4),
+        Err(Error::Unsupported("required metadata item"))
+    );
+    assert_eq!(
+        with_flags(4 | 2),
+        Err(Error::Unsupported("required metadata item"))
+    );
+    assert!(
+        with_flags(2).is_ok(),
+        "IsVirtualDisk alone is not IsRequired"
+    );
+    assert!(with_flags(0).is_ok());
+}
+
+/// `IsRequired` on a user item refuses the open even when the item's id is one of the known system
+/// items' ids: a user item is never one of the items this crate understands.
+#[test]
+fn a_required_user_item_with_a_known_id_refuses_the_open() {
+    let mut items = known_items();
+    items.push(Item {
+        id: Guid::ITEM_FILE_PARAMETERS,
+        offset: 0x7_0000,
+        data: vec![0; 4],
+        flags: FLAG_IS_USER | FLAG_IS_REQUIRED,
+    });
+    assert_eq!(
+        open(&region(&items, mib())),
+        Err(Error::Unsupported("required metadata item"))
+    );
+    // Without IsRequired the same user item is skipped.
+    items[5].flags = FLAG_IS_USER;
+    assert!(open(&region(&items, mib())).is_ok());
 }
 
 #[test]

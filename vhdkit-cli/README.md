@@ -183,9 +183,9 @@ Run from this directory:
 
 `tests/cli.rs` runs the binary as a child process over derived images and checks the contract above, including that the
 file is not modified and a truncation and bit-flip sweep through the process boundary. `tests/blocks_read.rs` covers
-`blocks` and `read`: partial outputs, the input-as-output refusals, hostile parent names, escaping and, on Windows,
-that no spelling of a named pipe connects to it (it starts a PowerShell pipe server). Minimum supported Rust version
-1.85.
+`blocks` and `read`: partial outputs, the input-as-output refusals (a parent too), hostile parent names, the run cap,
+the deadline, every escaped character class and, on Windows, that no spelling of a named pipe connects to it (it starts
+a PowerShell pipe server). Minimum supported Rust version 1.85.
 
 ## Platforms
 

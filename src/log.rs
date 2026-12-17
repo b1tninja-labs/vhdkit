@@ -297,7 +297,7 @@ pub fn assemble_sector(
 fn check_data_sector(sector: &[u8; SECTOR_SIZE], entry_sequence: u64) -> Result<(), Error> {
     let high = u64::from(le_u32(sector, 4));
     let low = u64::from(le_u32(sector, SECTOR_SIZE - 4));
-    if sector[..4] != DATA_SECTOR_SIGNATURE || (high << 32 | low) != entry_sequence {
+    if sector[..4] != DATA_SECTOR_SIGNATURE || ((high << 32) | low) != entry_sequence {
         return Err(Error::Invalid("log data sector"));
     }
     Ok(())

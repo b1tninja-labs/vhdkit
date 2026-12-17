@@ -877,23 +877,23 @@ fn differential(
                 Ok(Extent::Zero { len }) => want.resize(want.len() + len as usize, 0),
                 Ok(Extent::File { offset: at, len }) => {
                     let end = at.checked_add(len);
-                    match end.and_then(|e| bytes.get(at as usize..usize::try_from(e).ok()?)) {
-                        Some(b) => want.extend_from_slice(b),
-                        None => {
-                            planned_ok = false;
-                            break;
-                        }
+                    if let Some(b) =
+                        end.and_then(|e| bytes.get(at as usize..usize::try_from(e).ok()?))
+                    {
+                        want.extend_from_slice(b);
+                    } else {
+                        planned_ok = false;
+                        break;
                     }
                 }
                 Ok(Extent::Parent { len }) => {
                     let pos = offset + want.len() as u64;
                     let mut b = vec![0u8; len as usize];
-                    match image.parent().map(|p| p.read_at(pos, &mut b)) {
-                        Some(Ok(())) => want.extend_from_slice(&b),
-                        _ => {
-                            planned_ok = false;
-                            break;
-                        }
+                    if let Some(Ok(())) = image.parent().map(|p| p.read_at(pos, &mut b)) {
+                        want.extend_from_slice(&b);
+                    } else {
+                        planned_ok = false;
+                        break;
                     }
                 }
                 Err(_) => {
@@ -1378,7 +1378,7 @@ fn mutate_structural(rng: &mut Rng, seed: &Seed, notes: &mut Vec<String>) -> Vec
                     & !0xFFFFF;
                 let state = rng.below(8) as u64;
                 let reserved = if rng.chance(1, 4) {
-                    (rng.next() & 0x7_FFF8) as u64
+                    rng.next() & 0x7_FFF8
                 } else {
                     0
                 };

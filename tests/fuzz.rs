@@ -47,7 +47,7 @@ use common::{
     ImageBuilder, MB, STATE_ZERO, WIN_SEQ, braced, locator, windows_locator, windows_log,
 };
 use vhdkit::crc32c::checksum;
-use vhdkit::disk::{DEFAULT_MAX_CHAIN_DEPTH, Image, OpenOptions, ParentOpener};
+use vhdkit::disk::{DEFAULT_MAX_CHAIN_DEPTH, Extent, Image, OpenOptions, ParentOpener};
 use vhdkit::inspect::{Limits, inspect};
 use vhdkit::log::ReplayLimits;
 use vhdkit::parent::Candidate;
@@ -806,7 +806,7 @@ fn mutate_core(rng: &mut Rng, seed: &Seed, notes: &mut Vec<String>, ext: bool) -
 }
 
 /// Plan and read a few ranges of the virtual disk, checking what a plan must satisfy.
-fn exercise(image: &Image<Count<'_>>) {
+fn exercise(image: &Image<Count<'_>>, bytes: &[u8]) {
     let vs = image.virtual_size();
     let ranges = [
         (0, vs.min(65536)),
@@ -846,10 +846,89 @@ fn exercise(image: &Image<Count<'_>>) {
         }
         if len <= 1 << 20 {
             let mut buf = vec![0u8; usize::try_from(len).unwrap()];
-            let _ = image.read_at(offset, &mut buf);
+            let whole = image.read_at(offset, &mut buf);
+            differential(image, bytes, offset, len, &buf, whole.is_ok());
         }
     }
     let _ = image.validate_bat(1 << 12, 1 << 10);
+}
+
+/// `Image::read_at` against the planned extents on the same bytes: re-materialise the plan by hand
+/// (zero runs as zeros, file runs from the file bytes, parent runs from the parent), and the range
+/// read in two halves; all must equal the one-shot read, and a file run must lie inside the file.
+fn differential(
+    image: &Image<Count<'_>>,
+    bytes: &[u8],
+    offset: u64,
+    len: u64,
+    got: &[u8],
+    ok: bool,
+) {
+    let Ok(plan) = image.plan_read(offset, len) else {
+        return;
+    };
+    // A replayed log overlays the file and may extend it, so the raw bytes are not the answer
+    // then: only the split-read agreement below applies.
+    if !image.log_replayed() {
+        let mut want = Vec::with_capacity(got.len());
+        let mut planned_ok = true;
+        for extent in plan {
+            match extent {
+                Ok(Extent::Zero { len }) => want.resize(want.len() + len as usize, 0),
+                Ok(Extent::File { offset: at, len }) => {
+                    let end = at.checked_add(len);
+                    if let Some(b) =
+                        end.and_then(|e| bytes.get(at as usize..usize::try_from(e).ok()?))
+                    {
+                        want.extend_from_slice(b);
+                    } else {
+                        planned_ok = false;
+                        break;
+                    }
+                }
+                Ok(Extent::Parent { len }) => {
+                    let pos = offset + want.len() as u64;
+                    let mut b = vec![0u8; len as usize];
+                    if let Some(Ok(())) = image.parent().map(|p| p.read_at(pos, &mut b)) {
+                        want.extend_from_slice(&b);
+                    } else {
+                        planned_ok = false;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    planned_ok = false;
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            ok, planned_ok,
+            "read_at ok={ok} but the plan materialises ok={planned_ok} at ({offset}, {len})"
+        );
+        if ok {
+            assert!(want == got, "plan and read_at differ at ({offset}, {len})");
+        }
+    }
+    if !ok {
+        return;
+    }
+    if len >= 2 {
+        let half = len / 2;
+        let mut a = vec![0u8; half as usize];
+        let mut b = vec![0u8; (len - half) as usize];
+        let ra = image.read_at(offset, &mut a);
+        let rb = image.read_at(offset + half, &mut b);
+        assert!(
+            ra.is_ok() && rb.is_ok(),
+            "halves of ({offset}, {len}) fail but the whole succeeds"
+        );
+        a.extend_from_slice(&b);
+        assert!(
+            a == got,
+            "split read differs from whole at ({offset}, {len})"
+        );
+    }
 }
 
 fn options(iter: usize) -> OpenOptions {
@@ -896,7 +975,7 @@ fn drive(img: &[u8], iter: usize, peak: &Stats) {
     }
     if let Ok(image) = Image::open(src, &options(iter)) {
         peak.opened.set(peak.opened.get() + 1);
-        exercise(&image);
+        exercise(&image, img);
     }
     check_bound(&total, &[img.len()]);
     peak.peak.set(peak.peak.get().max(total.get()));
@@ -1014,7 +1093,7 @@ fn drive_chain(child: &[u8], parent: &[u8], iter: usize, peak: &Stats) {
             at = p;
         }
         assert!(depth <= DEFAULT_MAX_CHAIN_DEPTH, "chain depth {depth}");
-        exercise(&image);
+        exercise(&image, child);
     }
     check_bound(&total, &[child.len(), parent.len()]);
     peak.peak.set(peak.peak.get().max(total.get()));
@@ -1216,4 +1295,216 @@ fn fuzz_generator_is_deterministic() {
         }
     }
     assert_eq!(h, 0xcab8_8a05_c8c5_7cea);
+}
+
+/// Region offsets and lengths as the first region table lists them.
+fn table_regions(img: &[u8]) -> Vec<(u64, u64)> {
+    (0..3)
+        .filter_map(|i| {
+            let e = 196608 + 16 + 32 * i;
+            Some((rd64(img, e + 16)?, u64::from(rd64(img, e + 24)? as u32)))
+        })
+        .collect()
+}
+
+/// A log region of 1 MiB holding several valid entries: two consecutive sequences, a stale older
+/// one, and a wrapped entry at the end of the ring, with `Tail` fields drawn at random.
+fn write_ring(rng: &mut Rng, seed: &Seed, img: &mut [u8], notes: &mut Vec<String>) -> bool {
+    let Some(l) = seed.log_off else {
+        return false;
+    };
+    let Some(target) = rd64(img, seed.bat).map(|v| v & !0xFFFFF) else {
+        return false;
+    };
+    if l + (1 << 20) > img.len() {
+        return false;
+    }
+    img[l..l + (1 << 20)].fill(0);
+    let base = 1 + rng.below(1 << 20) as u64;
+    let slots = (1usize << 20) / 8192;
+    let mut desc = Vec::new();
+    for k in 0..rng.below(4) + 2 {
+        let slot = match rng.below(4) {
+            0 => 0,
+            1 => slots - 1,
+            _ => rng.below(slots),
+        };
+        let seq = match rng.below(4) {
+            0 => base,
+            1 => base + k as u64,
+            2 => base.wrapping_sub(k as u64),
+            _ => base + 1,
+        };
+        let sector = [(k as u8).wrapping_mul(37) | 1; 4096];
+        let e = common::log_entry_overwrite(common::guid(0x1C), seq, target, &sector);
+        let at = l + slot * 8192;
+        img[at..at + 8192].copy_from_slice(&e);
+        let tail = match rng.below(4) {
+            0 => 0,
+            1 => (slot * 8192) as u64,
+            2 => (rng.below(slots) * 8192) as u64,
+            _ => rng.below(1 << 20) as u64,
+        };
+        put(img, at + 12, 4, tail);
+        reseal_entry(img, at);
+        desc.push((slot, seq, tail));
+    }
+    notes.push(format!("log ring {desc:?}"));
+    true
+}
+
+/// Structure-aware kinds the base fuzzer lacks: BAT entries over regions, bitmap entries and
+/// bitmap contents, region-table copies that disagree, and log rings with several valid sequences.
+fn mutate_structural(rng: &mut Rng, seed: &Seed, notes: &mut Vec<String>) -> Vec<u8> {
+    let mut img = seed.img.clone();
+    let size = img.len() as u64;
+    let regions = table_regions(&img);
+    let entries = (seed.bitmap + 1).max(13);
+    for _ in 0..=rng.below(3) {
+        match rng.below(5) {
+            0 => {
+                let i = rng.below(entries.min(14));
+                let i = if i == 13 { seed.bitmap } else { i };
+                let (ro, rl) = regions[rng.below(regions.len())];
+                let off = [
+                    ro,
+                    ro + (1 << 20),
+                    ro + rl,
+                    ro.wrapping_sub(1 << 20),
+                    0,
+                    size,
+                    size - (1 << 20),
+                ][rng.below(7)]
+                    & !0xFFFFF;
+                let state = rng.below(8) as u64;
+                let reserved = if rng.chance(1, 4) {
+                    rng.next() & 0x7_FFF8
+                } else {
+                    0
+                };
+                notes.push(format!(
+                    "bat[{i}] state {state} off {off:#x} rsv {reserved:#x}"
+                ));
+                put(&mut img, seed.bat + 8 * i, 8, state | reserved | off);
+            }
+            1 => {
+                // The sector bitmap entry: a state and a target, and the bitmap's own bytes.
+                let state = [0u64, 1, 2, 3, 6, 7][rng.below(6)];
+                let src = rd64(&img, seed.bat + 8 * rng.below(4)).unwrap_or(0) & !0xFFFFF;
+                let at = rd64(&img, seed.bat + 8 * seed.bitmap).unwrap_or(0) & !0xFFFFF;
+                let to = [src, at, 0, size][rng.below(4)];
+                notes.push(format!("bitmap entry state {state} -> {to:#x}"));
+                put(&mut img, seed.bat + 8 * seed.bitmap, 8, state | to);
+                let fill = [0u8, 0xFF, 0xAA, 0x0F][rng.below(4)];
+                if let Some(b) = img.get_mut(at as usize..(at as usize + 4096).min(size as usize)) {
+                    notes.push(format!("bitmap bytes = {fill:#x}"));
+                    b.fill(fill);
+                }
+            }
+            2 => {
+                // A region-table copy that disagrees with the other, re-sealed on its own.
+                let t = [196608usize, 262144][rng.below(2)];
+                let e = t + 16 + 32 * rng.below(3);
+                let (ro, rl) = regions[rng.below(regions.len())];
+                match rng.below(5) {
+                    0 => put(&mut img, e + 16, 8, ro + (1 << 20) * rng.below(3) as u64),
+                    1 => put(
+                        &mut img,
+                        e + 24,
+                        4,
+                        [rl + (1 << 20), rl / 2, 1 << 20, 0][rng.below(4)],
+                    ),
+                    2 => put(&mut img, e + 28, 4, rng.below(2) as u64),
+                    3 => put(&mut img, t + 8, 4, rng.below(4) as u64),
+                    _ => {
+                        let other = t + 16 + 32 * rng.below(3);
+                        img.copy_within(other..other + 16, e);
+                    }
+                }
+                notes.push(format!("region table {t:#x} entry {e:#x} diverges"));
+                reseal(&mut img, t, 65536);
+            }
+            3 => {
+                write_ring(rng, seed, &mut img, notes);
+            }
+            _ => {
+                let h = [65536usize, 131072][rng.below(2)];
+                let seq = [0u64, 1, 2, u64::MAX, 1 << 63][rng.below(5)];
+                notes.push(format!("header {h:#x} sequence {seq:#x}"));
+                put(&mut img, h + 8, 8, seq);
+                reseal(&mut img, h, 4096);
+            }
+        }
+    }
+    img
+}
+
+const STRUCT_ITERATIONS: usize = 100;
+
+#[test]
+fn fuzz_structural_kinds() {
+    for (seed, base) in [
+        (dynamic(), 0x0123_4567_89AB_CDEF),
+        (differencing(), 0x1357_9BDF_0246_8ACE),
+        (logged(), 0xFEDC_BA98_7654_3211),
+    ] {
+        let rng_seed = offset_seed(base, seed_offset());
+        let mut rng = Rng::new(rng_seed);
+        let peak = Stats::default();
+        let parent = parent_seed();
+        for iter in 0..STRUCT_ITERATIONS * iters_multiplier() {
+            let mut notes = Vec::new();
+            let img = mutate_structural(&mut rng, &seed, &mut notes);
+            if only_iteration().is_some_and(|o| o != iter) {
+                continue;
+            }
+            guarded(seed.name, rng_seed, iter, &notes, || {
+                drive(&img, iter, &peak);
+                if seed.name == "differencing" {
+                    drive_chain(&img, &parent.img, iter, &peak);
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn fuzz_structural_generator_is_deterministic() {
+    let seed = logged();
+    let run = |s| {
+        let mut rng = Rng::new(s);
+        let mut notes = Vec::new();
+        (mutate_structural(&mut rng, &seed, &mut notes), notes)
+    };
+    assert_eq!(run(5), run(5));
+    assert_ne!(run(5).0, run(6).0);
+}
+
+/// Parents whose sector size, block size or disk size differ from the child's: every pairing must
+/// open or be refused, never panic, and a pair that opens must read consistently.
+#[test]
+fn fuzz_chain_with_mismatched_parent_geometry() {
+    let make_parent = |lss: u32, block: u32, disk: u64| {
+        let mut b = ImageBuilder::new(disk, block, lss);
+        b.data_write = common::guid(7);
+        b.disk_id = common::guid(0xE1);
+        b.file_write = b.disk_id;
+        b.present_block(0, |_| 0x55);
+        b.build()
+    };
+    let child = differencing();
+    let mut opened = 0;
+    for lss in [512u32, 4096] {
+        for block in [1u32 << 20, 2 << 20, 4 << 20] {
+            for disk in [2 * MB, 4 * MB, 8 * MB] {
+                let parent = make_parent(lss, block, disk);
+                let peak = Stats::default();
+                guarded("geometry", 0, 0, &[format!("{lss} {block} {disk}")], || {
+                    drive_chain(&child.img, &parent, 1, &peak);
+                });
+                opened += peak.opened.get();
+            }
+        }
+    }
+    assert!(opened >= 1, "the matching geometry must open");
 }

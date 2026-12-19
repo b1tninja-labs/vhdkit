@@ -1,8 +1,8 @@
 name: release
 # Publishes to crates.io with Trusted Publishing (OIDC): no API token is stored in this repository.
 # It runs only when a version tag is pushed, and only after the same checks as `ci` pass.
-# See docs/publishing.md for the one-time setup on crates.io and GitHub. Until `publish = false` is removed from
-# Cargo.toml, the publish steps refuse to publish, which is the intended safety.
+# See docs/publishing.md for the one-time setup on crates.io and GitHub. The `publish` job waits for approval on the
+# `release` environment; nothing is published before a reviewer approves it.
 # vhdkit-allocprobe is never published (it holds the one `unsafe` impl); vhdkit-cli is a separate package, not a
 # workspace member, so it is published with --manifest-path after the library.
 on:

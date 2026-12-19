@@ -1,6 +1,6 @@
 # vhdkit sources: the specification spine
 
-Updated 2026-12-03 (M0 recovery added at the end; first written 2026-12-02). **Read** means the text was read from the corpus for this project; **not found** means a name search
+Updated 2026-12-03 (M0 recovery added at the end; first written 2026-12-02) and with dated sections through 2026-12-16; a dated section describes the state of that day, and a later one says where it was superseded. **Read** means the text was read from the corpus for this project; **not found** means a name search
 of `D:\reference` found nothing; **unread** means present but not read. Nothing here quotes a specification, and every
 claim in `PLAN.md` and `ROADMAP.md` comes from the text listed below, not from memory.
 
@@ -153,7 +153,8 @@ These are the crate's, each tested and named in `ROADMAP.md`.
   header and BAT value in the tests is hand-built from R1 to R6, and says so in its test file. The only vectors taken from
   a published document are the CRC-32C ones above.
 - No real VHDX image was available, so nothing was checked against an image written by Windows. R7 stays open until one
-  is read.
+  is read. (Superseded the same day: seven real images closed R7, "Real-image check"; Windows-written images followed on
+  2026-12-04, "Windows-written images".)
 
 ## Wave 1 build (2026-12-03): what the code reads and the choices it makes
 
@@ -246,25 +247,29 @@ All images are **derived**, built by the test builders from R1 to R6, R8 and R12
 - A log that needs replay is refused with `Unsupported` unless replay is requested; replay is in memory and the source
   is never written (a test compares the image bytes before and after).
 - Chain: iterative, identity fed to `ChainGuard` is each file's header FileWriteGuid (which also catches two copies of one
-  file; it was the Virtual Disk ID until 2026-12-04, see "Windows-written images"); a parent not found is `Invalid`; a parent shorter than its child fails at read time with the parent's range
-  error (open question: zeros or error). `Image::open` does not run `validate_bat` (one read per entry); callers ask.
+  file; it was the Virtual Disk ID until 2026-12-04, see "Windows-written images"); a parent not found is `Invalid`; a parent shorter than its child failed at read time with the parent's range
+  error when this was written (superseded: the part beyond the parent's end reads as zeros, "Differencing child larger
+  than its parent" below). `Image::open` does not run `validate_bat` (one read per entry); callers ask.
 - Defaults for the owner (D6): chain depth 64, file length 2^50, `inspect` budget 8 MiB read and 4,096 entries scanned.
 - Bug found by the reader and fixed in `Bat::validate_all`: the last chunk of a differencing BAT is padded with entries
   past the last payload block, and the scan read them as payload blocks, refusing every valid differencing image whose
   block count is not a multiple of the chunk ratio. Regression test `diff::whole_table_scan_accepts_the_padded_last_chunk`.
-- Weaker than the rows claim: `vhdx.hostile.alloc` has no allocator count (see ROADMAP); `vhdx.hostile.truncate` flips
-  the bytes of the small structures, not every byte of the BAT or payload.
+- Weaker than the rows claim when this was written: `vhdx.hostile.alloc` had no allocator count (closed the same day by
+  the separate `vhdkit-allocprobe` crate, see ROADMAP); `vhdx.hostile.truncate` flips the bytes of the small
+  structures, not every byte of the BAT or payload.
 
 ## The command-line crate (2026-12-03)
 
 `vhdkit-cli/` is a separate crate (D3) that wraps `inspect` for a caller that runs it as a child process. Its GUID
-text is the lowercase 8-4-4-4-12 form of the MS-DTYP packet byte order, **unverified** (R7, D9). A real-image check that
-needs no Hyper-V: write a VHDX with a tool that does not (`diskpart` `create vdisk` from an elevated prompt uses the
+text is the lowercase 8-4-4-4-12 form of the MS-DTYP packet byte order (unverified when this section was written;
+confirmed the same day, "Real-image check"). The command-line crate now has three commands, `inspect`, `blocks` and
+`read`, and is published (`docs/publishing.md`). The real-image check as planned then, needing no Hyper-V: write a VHDX with a tool that does not (`diskpart` `create vdisk` from an elevated prompt uses the
 Virtual Disk Service; `qemu-img create -f vhdx` if installed; or any image the owner supplies), read the 16 bytes of the
 BAT region entry in the region table at 192 KB, and compare them with the region GUID in R8. If the bytes are
 `66 77 C2 2D 23 F6 00 42 9D 64 11 5E 9B FD 4A 08`, the first three fields are little-endian and R7 closes. The same file's
 header gives a FileWriteGuid to compare against any tool that prints it. Neither `qemu-img` nor an elevated `diskpart`
-was available in the session that wrote this, so it was not run.
+was available in the session that wrote this, so it was not run; seven existing WSL and Docker images were used
+instead.
 
 ## Differencing child larger than its parent (2026-12-03)
 
@@ -281,7 +286,8 @@ MS-VHDX, MS-DTYP, MS-RSVD and MS-ERREF are now in the openspecs collection. Re-r
 braces; the parent's DataWriteGuid must match one of the two fields; paths are evaluated relative_path, volume_path,
 absolute_win32_path. This agrees with the code (which tolerates a present `parent_linkage2`, since an image may carry
 one). MS-DTYP 2.3.4.2 (packet GUID) gives Data1, Data2 and Data3 little-endian, Data4 as bytes. MS-VHDX itself does
-not say the file stores GUIDs in the packet form, so R7 / D9 stay unverified until a real image is read.
+not say the file stores GUIDs in the packet form, so R7 / D9 stayed unverified until a real image was read (closed on
+2026-12-03, "Real-image check").
 
 ## Real-image check (2026-12-03)
 

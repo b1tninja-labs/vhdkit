@@ -1,16 +1,20 @@
-# vhdkit: a read-only reader for VHDX (and maybe VHD) virtual disks, built from the specification
+# vhdkit: a read-only reader for VHDX virtual disks (legacy VHD decided out), built from the specification
 
-Status: **scaffolded 2026-12-03 at the owner's request; M0 to M4 built, M5 open, unsequenced.** The plan was written
+Status: **scaffolded 2026-12-03 at the owner's request; M0 to M4 built, M5 open, unsequenced; published on crates.io as
+`vhdkit` and `vhdkit-cli` 0.1.0 (2026-12-05) and 0.1.1 (2026-12-14).** The plan was written
 2026-12-02 as plan-only (`D:\code\AGENTS.md` says a plan directory is a document, and `PORTFOLIO.md` section 7 names
 scaffolding ahead of its wave as the failure mode); the owner's request of 2026-12-03 overrides that, as it did for
 `rdpkit`. The crate (`Cargo.toml`, `src/`, `tests/`) now holds the whole reader: GUID, CRC-32C, file type identifier,
 headers, region and metadata tables, BAT, the `Image` reader and extent planner, log detection and in-memory replay,
-differencing reads, the parent locator and chain, bounded `inspect`, and the hostile-input sweeps. In `ROADMAP.md` every
+differencing reads, the parent locator and chain, bounded `inspect`, and the hostile-input sweeps; the separate
+`vhdkit-cli` package adds `inspect`, `blocks` and `read` commands over it. In `ROADMAP.md` every
 row of M0 to M4 is `[ok]`. `vhdx.guid` closed on 2026-12-03 against seven real images (the specification is silent on
 the GUID byte order). `vhdx.hostile.alloc` closed the same day with a counting allocator in the separate
 `vhdkit-allocprobe` crate, since `unsafe` is forbidden in the library. M5 is `[open]`:
-`vhdx.consumer` needs an owner-supplied real image and a consumer's integration test, and the legacy `vhd.*` rows are
-blocked on a specification that is not in the corpus. Below, "No code exists" and the "reads: not yet" sentences
+`vhdx.consumer` was done once by hand on 2026-12-16 (a `SYSTEM` hive from a real Windows Server 2025 image,
+`docs/sources.md`) but needs an integration test in the consumer's repository, and the legacy `vhd.*` rows are out of
+scope (D2, decided OUT on 2026-12-04; the specification is not in the corpus either). Real Windows-written images,
+including differencing chains and one large image, have been read since 2026-12-04. Below, "No code exists" and the "reads: not yet" sentences
 describe the plan as written, not the repository. `ROADMAP.md` holds the obligation matrix and the owner decisions;
 `docs/sources.md` says exactly which sections were read. The project is not registered anywhere; the coordinator does
 that.
@@ -58,12 +62,15 @@ walks.
 - **The log is replayed only in memory, and only on request.** The image is never written. A non-empty log with replay
   not requested is reported, not silently ignored and not silently applied. The replayed overlay is bounded and
   represents zero descriptors as ranges.
-- **No `unsafe`** (`unsafe_code = "forbid"` in the manifest when the crate exists). **No I/O in the core**: no `std::fs`,
+- **No `unsafe`** (`unsafe_code = "forbid"` in the manifest). **No I/O in the core**: no `std::fs`,
   no sockets, no clock, no randomness. The core is a codec plus a planner over buffers the caller fetched.
 - **No panics on input.** Indexing and slicing go through checked helpers; fuzz-style truncation and bit-flip tests run
   over every structure (rows `vhdx.hostile.*`).
 
 ## Shape of the API (a sketch, not a promise)
+
+Written before the crate. The built API is not a `Need`-based state machine: the caller implements `ByteSource`
+(positioned reads) and `ParentOpener`, and `disk::Image` plans and performs reads over them (`README.md`, "Using it").
 
 - A sans-I/O `Image` state machine: the caller feeds it bytes it asked for (`Need { file, offset, len }` in, buffers
   out) until it reports the disk geometry; then `plan_read(offset, len)` returns extents.
@@ -86,7 +93,7 @@ walks.
 
 ## Dependencies
 
-std only; `alloc` where possible so a `no_std` build stays open (the rdpkit precedent). CRC-32C is implemented in the
+`no_std` with `alloc`, no dependencies (the rdpkit precedent); `tests/` and the CLI use `std`. CRC-32C is implemented in the
 crate (a table-driven function is a few lines and is the only checksum the format uses). No third-party VHDX or VHD
 crate is wrapped or copied from, matching the rdpkit rule that the specification is the source of truth.
 
@@ -102,6 +109,6 @@ repository of that name (the existing crates `vhdx` and `vhd` are different name
 | 2 (M2) | Fixed and dynamic read: BAT, payload states, random-access extents; every hostile-input row green |
 | 3 (M3) | In-memory log replay |
 | 4 (M4) | Differencing: sector bitmap, parent locator, opener, chain checks |
-| 5 (M5) | The first consumer reads a hive out of a real VM image; legacy VHD only if D2 says in |
+| 5 (M5) | The first consumer reads a hive out of a real VM image (done by hand 2026-12-16, test pending); legacy VHD only if D2 says in (it says out) |
 
 Each rung ends in something that runs, and the next starts only when it does.

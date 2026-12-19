@@ -4,7 +4,7 @@ A child-process front end of `vhdkit::inspect` for a caller that must not load a
 privileged broker looking at an untrusted file). `inspect` makes one bounded, read-only inspection of one VHDX file and
 prints one line of JSON; `blocks` prints the allocation map of the virtual disk; `read` extracts bytes of the virtual
 disk. Images are only ever opened read-only. It is a separate crate so the `vhdkit` library
-keeps `unsafe` forbidden and no I/O. Both crates are publishable.
+keeps `unsafe` forbidden and no I/O. Both crates are published on crates.io (0.1.0 on 2026-12-05, 0.1.1 on 2026-12-14).
 
 ## Contract
 
@@ -183,11 +183,13 @@ Run from this directory:
 
 `tests/cli.rs` runs the binary as a child process over derived images and checks the contract above, including that the
 file is not modified and a truncation and bit-flip sweep through the process boundary. `tests/blocks_read.rs` covers
-`blocks` and `read`: partial outputs, the input-as-output refusals (a parent too), hostile parent names, the run cap,
+`blocks` and `read` (and `tests/special_files.rs` the paths that are not regular files): partial outputs, the input-as-output refusals (a parent too), hostile parent names, the run cap,
 the deadline, every escaped character class and, on Windows, that no spelling of a named pipe connects to it (it starts
 a PowerShell pipe server). Minimum supported Rust version 1.85.
 
 ## Platforms
 
 Windows opens with `share_mode(7)` and reads with `seek_read`; Unix reads with `read_at` from `std::os::unix::fs`.
-`cargo check --target x86_64-unknown-linux-gnu` type-checks the crate; the binary has not been run on Linux.
+CI (`.github/workflows/ci.yml`) builds and tests the crate on `ubuntu-latest` and `windows-latest` (the release build
+too, since the panic and deadline seams exist only in debug builds), and on Rust 1.85. The Linux leg has been a blocking
+check since 2026-12-04 (commit `21e5fc8`, which removed `continue-on-error`).

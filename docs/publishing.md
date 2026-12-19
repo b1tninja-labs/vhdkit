@@ -1,8 +1,10 @@
 # Publishing vhdkit to crates.io
 
 `vhdkit` and `vhdkit-cli` 0.1.0 were published on 2026-12-05, the first publish with an API token, by the
-coordinating session, which also reported adding the Trusted Publisher entries (not re-checked from here). From now a
-release is a tag push. This page follows `rdpkit`'s `docs/publishing.md`.
+coordinating session, which also reported adding the Trusted Publisher entries. `vhdkit` and `vhdkit-cli` 0.1.1
+were published on 2026-12-14 by `release.yml` on the tag `v0.1.1` through Trusted Publishing: crates.io records both
+versions as published by GitHub Actions run 49228308518 on the commit `e596618` (read from the crates.io API on
+2026-12-19), so the Trusted Publisher entries work. A release is a tag push. This page follows `rdpkit`'s `docs/publishing.md`.
 
 Source for the Trusted Publishing facts: the crates.io page <https://crates.io/docs/trusted-publishing>, read
 2026-12-05 by the coordinating session (RFC 3691 is the design). Re-read it before relying on a detail.
@@ -35,13 +37,15 @@ Checked first on 2026-12-05 for 0.1.0, and describing what 0.1.1 ships:
   it before a release. No disk image, capture, kernel or file from a real machine ships: the tests build their images
   in code, and `tests/real_images.rs` reads files named by environment variables. `docs/tiny_image.txt` must ship,
   because `src/disk.rs` includes it.
-- `vhdkit-cli`: ships its sources, tests, `README.md`, `LICENSE`, `NOTICE` and tool configuration. `cargo package`
+- `vhdkit-cli`: ships its sources, tests, `README.md`, `LICENSE`, `NOTICE` and tool configuration (0.1.0 shipped
+  without the last two; 0.1.1 added them). `cargo package`
   cannot verify it until the matching `vhdkit` version is on crates.io, because it resolves the dependency there;
   check `cargo package --list` before the tag.
 
 ## One-time setup, in order
 
-Done for 0.1.0, as reported by the publishing session; check before the first tag, because `release.yml` has never run:
+Done for 0.1.0, as reported by the publishing session, and exercised by the 0.1.1 release (`release.yml` has run once,
+for `v0.1.1`):
 
 1. On crates.io, for each of `vhdkit` and `vhdkit-cli`: Settings, Trusted Publishing: repository owner
    `b1tninja-labs`, repository `vhdkit`, workflow `release.yml`, environment `release`.

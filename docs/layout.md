@@ -1,13 +1,17 @@
 # Crate layout
 
-A single crate: `Cargo.toml`, `src/lib.rs`, `tests/`.
+The library is a single crate: `Cargo.toml`, `src/lib.rs`, `tests/`. Two more packages sit beside it, neither a member
+of a workspace (there is no `[workspace]` table): `vhdkit-cli/` (the command-line front end, published) and
+`vhdkit-allocprobe/` (the counting-allocator test crate, never published).
 
 - Library code lives under `src/`; keep `lib.rs` to module declarations and re-exports. The crate is `no_std` with
   `alloc`; nothing in `src/` reads a file, a socket, a clock or a random source.
 - One module per structure of [MS-VHDX]: `source` (the caller-supplied byte source), `error`, `guid`, `crc32c`,
   `header` (file type identifier and the two headers), `region`, `meta` (metadata table and the known items), `bat`,
-  `parent` (the parent locator item and the chain), `log`, `disk` (the virtual-disk reader and its extents).
-- Integration tests live in `tests/`, one file per module, and use only the public API. Unit tests sit beside the code
+  `parent` (the parent locator item and the chain), `log`, `disk` (the virtual-disk reader and its extents). One module
+  is not a structure of the format: `inspect`, the bounded inspection of one image.
+- Integration tests live in `tests/`, mostly one file per module, and use only the public API; the rest are cross-cutting
+  (`read`, `diff`, `hostile`, `fuzz`, `model`, `real_images`, `windows_layout`, `windows_hostile`, `lint`). Unit tests sit beside the code
   in `#[cfg(test)]` modules. A row of `ROADMAP.md` that is not built has an `#[ignore]` stub in `tests/` whose reason
   names the row id; stubs are filled in, never deleted.
 - Lints are configured in the manifest (`[lints]`), not with `#![...]` attributes scattered in files.

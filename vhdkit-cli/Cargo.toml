@@ -19,7 +19,7 @@ path = "src/main.rs"
 vhdkit = { path = "..", version = "0.1.1" }
 
 [features]
-# Tests that need a std newer than the MSRV (`File::lock`, stable in 1.89). Off by default so that
+# Tests that need a std newer than the MSRV (`File::lock`, which Rust 1.85 lacks). Off by default so that
 # `cargo +1.85 test` compiles everywhere; the stable CI jobs and developers turn it on.
 stable-tests = []
 

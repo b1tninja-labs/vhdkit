@@ -6,7 +6,8 @@ The crate owns no file, socket, clock or random source and contains no `unsafe` 
 `no_std` with `alloc`. The caller supplies bytes through the `ByteSource` trait; the reader never writes an image, never
 rewrites a header or a parent path, and replays the log only in memory, on request.
 
-Published on crates.io as `vhdkit`, with the `vhdkit-cli` command-line front end. There are no dependencies.
+Published on crates.io as `vhdkit` (0.1.0 on 2026-12-05, 0.1.1 on 2026-12-14), with the `vhdkit-cli` command-line front end
+(same versions). There are no dependencies.
 
 ## What is built
 
@@ -27,33 +28,40 @@ Built (`[ok]`):
 - the parent locator, the candidate paths in the order the specification gives, the linkage check and a parent chain
   walked iteratively with a depth cap and a loop guard (`vhdx.parent.*`);
 - a bounded inspection of one image for a caller that walks the chain itself (`vhdx.inspect`), and the separate
-  `vhdkit-cli` front end over it (`vhdx.cli`, see `vhdkit-cli/README.md`).
+  `vhdkit-cli` front end over it, whose `inspect` command is this and whose `blocks` (allocation map) and `read`
+  (extract virtual disk bytes) commands sit on the reader (`vhdx.cli`, `vhdx.cli.blocks`, `vhdx.cli.read`, see
+  `vhdkit-cli/README.md`).
 
 Closed on 2026-12-03: `vhdx.guid` (byte order confirmed on seven real images, `docs/sources.md`) and
 `vhdx.hostile.alloc` (counting-allocator proof in the separate `vhdkit-allocprobe` crate).
 
 Not done (`[open]`):
 
-- `vhdx.consumer`: no consumer (`winhive`, `authroots`) has read a hive through this crate from a real image.
+- `vhdx.consumer`: no test exists in a consumer's repository (`winhive`, `authroots`). A `SYSTEM` hive was read once by
+  hand, on 2026-12-16, from a real Windows Server 2025 image through this crate, `diskkit`, `ntfskit` and `winhive`
+  (`docs/sources.md`, "End-to-end read of a registry hive from a real image"); the row stays `[open]` until a test does.
 - `vhd.footer`, `vhd.dynamic`, `vhd.diff`: legacy VHD is out of scope (owner decision D2, 2026-12-04). The rows stay
   in the matrix as markers; a VHD parent is refused.
 
-Open owner decisions (D2 to D9 in `ROADMAP.md`) include which region table copy wins when only one is valid (D8; the
-first valid copy is used) and the default caps (D6).
+Decided or closed owner decisions: the name (D1), legacy VHD out (D2), the GUID byte order (D9). Still open in
+`ROADMAP.md` are D3 to D8, among them which region table copy wins when only one is valid (D8; the first valid copy is
+used) and the default caps (D6).
 
 ## Caveat: every test image is derived
 
 The specification has no structure example (its section 3 is "None"). Every image stored in the tests, and in the
 examples below, is hand-built by the test builder in `tests/common/mod.rs` from layouts recovered from the
 specification (`docs/sources.md`, "M0 recovery"). No disk image is kept in the repository. The reader has also been
-run against images written by Windows (Hyper-V `New-VHD`, including differencing chains, and a Windows Server 2025
-evaluation image) through tests that are skipped unless environment variables name the files (`tests/real_images.rs`,
-`docs/sources.md`, "Windows-written images"), so CI does not run them.
+run against images written by Windows (Hyper-V `New-VHD`, including differencing chains, a Windows Server 2025
+evaluation image of 11.7 GB and a differencing child of it read through the chain) through tests that are skipped unless
+environment variables name the files (`tests/real_images.rs`, `docs/sources.md`, "Windows-written images"), so CI does
+not run them. Not covered by any real file: allocated blocks of a differencing image, a partially present block and a
+sector bitmap entry (`docs/sources.md`, "Not covered").
 
 [MS-VHDX] does not state the byte order of its GUIDs (`docs/sources.md` R7, `ROADMAP.md` `vhdx.guid`). The crate holds a
 GUID as the 16 bytes in the file and prints it as `Data1-Data2-Data3-Data4`, with the first three fields little-endian,
-the packet representation of [MS-DTYP] 2.3.4.2. The two region GUIDs the reader compares against matched in all seven
-real files. Later real-image checks are recorded in `docs/sources.md`.
+the packet representation of [MS-DTYP] 2.3.4.2. That order is confirmed by observation, not by the specification: the
+two region GUIDs the reader compares against matched in all seven real files, and every later real image opened.
 
 ## Hostile-input stance
 

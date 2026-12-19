@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.1.1 (unreleased)
+## 0.1.1 (2026-12-14)
+
+Published to crates.io for `vhdkit` and `vhdkit-cli` through the release workflow (tag `v0.1.1`).
 
 - `header::read_current` (and so every open) returns `Error::Source` or `Error::Limit` for a header slot the source
   cannot deliver, instead of using the other slot, which may be stale.

@@ -1,8 +1,9 @@
 # vhdkit owner decisions: one page
 
 Each item says what, the options, a recommended default and the cost of being wrong, with the file and line that
-shows it (line numbers are of branch `vhdkit-cli`). "Default" is what the code does today, so answering "keep" to an
-item needs no change. Nothing here is decided by this file; `ROADMAP.md` (D1 to D9) and `docs/sources.md` stay the
+shows it (line numbers are of branch `vhdkit-cli` as written on 2026-12-03 and have drifted since: search for the name
+rather than the number). "Default" is what the code does today, so answering "keep" to an item needs no change. Items 1,
+2, 20, 22 and 23 are closed; their headings say so. Nothing here is decided by this file; `ROADMAP.md` (D1 to D9) and `docs/sources.md` stay the
 record. Answer by number, for example "1 run it, 2 keep, 3 256 MiB, rest keep".
 
 ## A. Needs something from you (not just a yes)
@@ -87,10 +88,11 @@ behaviours; the zeros choice rests on Appendix A note 11 (`src/disk.rs:10-12`, `
 (default); read the file's old bytes; defer to parent. Recommended: keep. Cost: a consumer expecting stale data gets
 zeros (safe); the others can leak host data.
 
-**12. Parent shorter than its child.** Open question in `docs/sources.md:246`: today a read past the parent's end
-fails at read time with the parent's range error (`src/disk.rs:477`). Options: error (default); read zeros past the
-parent's end. Recommended: keep the error until a real chain shows otherwise. Cost: a legitimate chain where the child
-was grown is unreadable in the grown area; zeros would silently hide a wrong parent.
+**12. Parent shorter than its child. Superseded by item 19a: the default is now zeros.** When this page was written a
+read past the parent's end failed at read time with the parent's range error. It now reads as zeros and `plan_read`
+reports a `Zero` extent (`docs/sources.md`, "Differencing child larger than its parent"). Original options: error;
+read zeros past the parent's end. The cost noted then: zeros could hide a wrong parent; the error made a grown child
+unreadable in the grown area.
 
 **13. Log entry wrapping past the ring end.** An entry may continue sector by sector at the ring start
 (`src/log.rs:19-21`, "spec not explicit; unconfirmed against Windows", `docs/sources.md:202`). Options: allow
@@ -124,8 +126,10 @@ lenient. Recommended: keep. Cost: a future-format flag is accepted in some place
 **19. Fresh-image log.** `needed()` is a non-zero `LogGuid` with a non-zero `LogLength`; it cannot tell an empty
 initialised ring from a populated one, so a populated ring with no valid sequence is `Corrupt`
 (`src/log.rs:95`, `docs/sources.md:208-209`). Whether that is right for a newly created image needs a real image,
-so the same file as item 1 settles it: run `vhdkit-cli inspect` on a fresh image. Recommended: check with that file.
-Cost: a fresh image from some tool could be reported corrupt.
+so a fresh image settles it: run `vhdkit-cli inspect` on one. Partly settled: the nine images made by Hyper-V
+`New-VHD` on 2026-12-04 carry a zero `LogGuid`, so `needed()` is false for them and none was reported corrupt
+(`docs/sources.md`, "Windows-written images"); a fresh image from a tool that writes a non-zero `LogGuid` over an empty
+ring has not been seen. Cost: such an image could be reported corrupt.
 
 **19a. Child larger than its parent (default; you may reverse it).** 2.6.2.4 requires only an equal logical sector
 size, not equal virtual sizes. The part of a parent run that lies beyond the parent's virtual size reads as zeros, and
@@ -135,24 +139,29 @@ Cost: if Windows refuses such a chain, we read an image it would not open.
 
 ## D. Process and publishing
 
-**20. `publish = false` / crates.io.** Name `vhdkit` was free on 2026-12-03 (D1; trademarks not checked)
-(`Cargo.toml:11`, `vhdkit-cli/Cargo.toml:9`). Options: stay private (default); publish later. Recommended: stay
-private until item 1 is closed and a real image is tested. Cost of publishing early: an API and GUID text format
-that may change are then frozen under semver.
+**20. `publish = false` / crates.io. DECIDED 2026-12-05: publish.** `publish = false` was removed from `vhdkit` and
+`vhdkit-cli`; `vhdkit` and `vhdkit-cli` 0.1.0 (2026-12-05) and 0.1.1 (2026-12-14) are on crates.io, and
+`vhdkit-allocprobe` is never published (`docs/publishing.md`). Original text: name `vhdkit` was free on 2026-12-03
+(D1; trademarks not checked). Options: stay private (default); publish later. Recommended: stay private until item 1 is
+closed and a real image is tested (both were done before the decision). Cost of publishing early: an API and GUID text
+format that may change are then frozen under semver.
 
-**21. Patents (D7).** Whether a Microsoft promise covers [MS-VHDX] was not checked (`ROADMAP.md` D7). Options: check
-before publishing; ignore. Recommended: check before item 20. Cost: only relevant if published.
+**21. Patents (D7).** Whether a Microsoft promise covers [MS-VHDX] was not checked (`ROADMAP.md` D7), and no record says
+it was checked before the crates were published. Options: check before publishing; ignore. Recommended: check before
+item 20. Cost: only relevant if published, which it now is.
 
-**22. Merge or push the `vhdkit-cli` branch.** `vhdkit-cli` is about 38 commits ahead of `main` (`main` at d952a7d); the branch was
+**22. Merge or push the `vhdkit-cli` branch. CLOSED: merged (pull request #1, commit `fe9af9c`).** Original text:
+`vhdkit-cli` was about 38 commits ahead of `main` (`main` at d952a7d); the branch was
 pushed to origin on 2026-12-03, `main` was not touched. Options: merge into `main` locally; push both; keep as is. Recommended: merge into `main` locally after
 you read this page, push when the CI leg in item 23 is decided. Cost: leaving it split means the CLI, the
 `inspect` rows and later fixes are on a branch only.
 
-**23. CI Linux CLI leg.** `ubuntu-latest` x `vhdkit-cli` runs with `continue-on-error` because the CLI has never run
-on Linux (`.github/workflows/ci.yml:15`, `docs/ci-proposal.md`). Options: keep it non-blocking until it is green once
+**23. CI Linux CLI leg. CLOSED 2026-12-04: the leg was green and `continue-on-error` was removed (`21e5fc8`).** Original
+text: `ubuntu-latest` x `vhdkit-cli` ran with `continue-on-error` because the CLI had never run on Linux
+(`.github/workflows/ci.yml`, `docs/ci-proposal.md`). Options: keep it non-blocking until it is green once
 (default); make it blocking now; drop Linux for the CLI. Recommended: keep non-blocking, remove the line after the
 first green run. Cost: blocking now could fail the whole workflow on a first run nobody has seen.
 
 **24. Other open decisions from the roadmap.** D3 Python bindings: not now, separate crate if ever. D4 hive consumer:
 a thin adapter in `winhive`, not here. D5 `std` adapter: a feature-gated `ReadAt` adapter, off by default, versus
-examples only (`ROADMAP.md:89-98`). Recommended: as stated there. Cost: low; each can be reversed later.
+examples only (`ROADMAP.md`, D3 to D5). Recommended: as stated there. Cost: low; each can be reversed later.

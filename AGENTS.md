@@ -10,6 +10,10 @@ The directory was plan-only on 2026-12-02. On 2026-12-03 the owner asked for the
 research, ROADMAP), which overrides the earlier "plan only, no scaffold" rule, exactly as it did for `rdpkit` the day
 before. The crate is a no-I/O core, `no_std` with `alloc`; the caller supplies bytes through `ByteSource`.
 
+Published on crates.io: `vhdkit` 0.1.0 (2026-12-05) and 0.1.1 (2026-12-14), and the separate package `vhdkit-cli`
+(same two versions); `vhdkit-allocprobe` is never published (`docs/publishing.md`). `vhdkit-cli` has three commands,
+`inspect`, `blocks` and `read`.
+
 ## Commands
 
 Run from this directory, never from `D:\code`:
@@ -30,7 +34,8 @@ reading its licence and saying why; there is none today.
    the same change as the row that uses it. The extraction lost every figure and equation; they were recovered on
    2026-12-03 from `[MS-VHDX].pdf` inside `D:\reference\msos\zips\windows.zip` (`docs/sources.md`, "M0 recovery": the
    figure rows from `pdftotext -raw`, the equations and the layout pictures from the PDF's raster images). Anything
-   still unconfirmed is marked unverified there, in particular the GUID byte order (R7).
+   still unconfirmed is marked unverified there. The GUID byte order (R7) is no longer one of them: it was confirmed
+   on real images on 2026-12-03 (`docs/sources.md`, "Real-image check").
 7. **The name was checked on 2026-12-03 and is free** (`ROADMAP.md`, D1): 404 on the crates.io, PyPI and npm
    registries and no GitHub repository of that name. Publishing is a separate owner decision, so `publish = false`
    stays until the owner decides to publish.

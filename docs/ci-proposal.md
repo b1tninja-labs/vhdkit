@@ -5,21 +5,25 @@ one; it records what that workflow covers, what it leaves out, and a proposed ch
 
 ## Adopted
 
-The proposed jobs below are now in `.github/workflows/ci.yml`, unrun (the workflow cannot be run from the development
-machine):
+The proposed jobs below are now in `.github/workflows/ci.yml`, and have run on GitHub since (the ubuntu CLI leg was
+reported green on 2026-12-04, commit `21e5fc8`). The file has since grown: the `check` matrix also covers
+`vhdkit-allocprobe`, and the CLI's tests also run as a release build (the panic and deadline seams exist only in debug
+builds). The list as adopted:
 
-- `check`: matrix `os: [ubuntu-latest, windows-latest]` x `crate: [., vhdkit-cli]`, `fail-fast: false`, stable Rust
+- `check`: matrix `os: [ubuntu-latest, windows-latest]` x `crate: [., vhdkit-cli, vhdkit-allocprobe]`, `fail-fast: false`, stable Rust
   with `rustfmt` and `clippy`, `working-directory` set per crate, all four gates (the doc step with
   `RUSTDOCFLAGS=-D warnings`). The library's fuzz and hostile tests stay in the normal `cargo test`; expect about
   15-30 s.
-- The `ubuntu-latest` / `vhdkit-cli` leg has `continue-on-error: true` (as an expression on the matrix), because the
-  CLI tests have never run on Linux. The first run decides; remove the line once it is green.
+- The `ubuntu-latest` / `vhdkit-cli` leg had `continue-on-error: true` (as an expression on the matrix), because the
+  CLI tests had never run on Linux. It was removed on 2026-12-04 (`21e5fc8`) once the leg was green, so every leg now
+  blocks.
 - `msrv`: Rust 1.85, `cargo test` in `.` and in `vhdkit-cli`, ubuntu only. It calls `cargo +1.85 test`, because each
   crate's `rust-toolchain.toml` says `stable` and would otherwise override the installed 1.85 (the old job had this
   defect and was in effect testing on stable).
 - `nostd`: ubuntu only, stable Rust with the `x86_64-unknown-none` target added through the action's `targets:` input,
   `cargo build --lib --target x86_64-unknown-none` in `.`. That target ships no `std`, so the build proves the library's
-  `no_std` + `alloc` claim. Built clean on 2026-12-03 on stable and on 1.85 (run locally; the CI job itself is unrun).
+  `no_std` + `alloc` claim. Built clean on 2026-12-03 on stable and on 1.85 (run locally; the CI job was added the same
+  day).
 - Action pins are unchanged: `actions/checkout@v4`, `dtolnay/rust-toolchain@stable` and `@1.85`.
 
 The sections below describe the workflow as it was before this change.
@@ -61,11 +65,12 @@ Optional: `cargo check --target x86_64-unknown-linux-gnu` is redundant once Linu
 
 ## The CLI on Unix
 
-`vhdkit-cli/src/main.rs` has a `cfg(unix)` branch: `read_some` calls `std::os::unix::fs::FileExt::read_at`, and the
+`vhdkit-cli/src/input.rs` has a `cfg(unix)` branch: `read_some` calls `std::os::unix::fs::FileExt::read_at`, and the
 `share_mode` call is inside `#[cfg(windows)]`, so no Unix code names a Windows API. Checked by reading, and by
 `cargo check` and `cargo clippy --all-targets -- -D warnings` for `--target x86_64-unknown-linux-gnu` on the Windows
-development machine (both clean). That proves the code type-checks and lints, not that it behaves: the binary has not
-been run on Linux, and the CLI's tests have not run there. The Linux leg of the matrix would be the first real run.
+development machine (both clean). That proves the code type-checks and lints, not that it behaves. When this was
+written the binary had not been run on Linux; the Linux leg of the matrix was the first real run, and it went green
+(`21e5fc8`).
 
 Doubts, not verified:
 
@@ -76,5 +81,5 @@ Doubts, not verified:
   that as a cost, or check the file type itself first.
 - On both platforms a concurrent writer can change bytes between reads (Unix takes no lock; Windows share mode 7 allows
   it), so the output can describe a file in motion.
-- The tests in `cli.rs` use `std::env::temp_dir()` and `CARGO_BIN_EXE_vhdkit-cli`, neither Windows specific, but they
-  have only been run on Windows.
+- The tests in `cli.rs` use `std::env::temp_dir()` and `CARGO_BIN_EXE_vhdkit-cli`, neither Windows specific; they were
+  first run on Windows only and now run on Linux in CI.

@@ -1192,3 +1192,26 @@ fn open_failures_never_name_the_path() {
     assert!(!r.text().contains("secret-parent"), "{}", r.text());
     assert!(!r.stderr.contains("secret-parent"), "{}", r.stderr);
 }
+
+/// The content of a disk is not for other users: the output is created with mode 0o600, and the
+/// umask can only remove bits from that. `--force` publishes a new file over the old one, so a
+/// looser mode on the file it replaces is not inherited.
+#[cfg(unix)]
+#[test]
+fn an_output_file_is_not_readable_by_group_or_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode();
+    let d = dir();
+    let p = put(&d, "a.vhdx", &sample().0.build());
+    let out = d.join("out.bin");
+    let r = read(&p, 0, 16, s(&out), &[]);
+    assert_eq!(r.code, 0, "{} / {}", r.text(), r.stderr);
+    assert_eq!(mode(&out) & 0o077, 0, "mode {:o}", mode(&out));
+
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert_eq!(mode(&out) & 0o777, 0o666);
+    let r = read(&p, 0, 16, s(&out), &["--force"]);
+    assert_eq!(r.code, 0, "{} / {}", r.text(), r.stderr);
+    assert_eq!(std::fs::read(&out).unwrap().len(), 16);
+    assert_eq!(mode(&out) & 0o077, 0, "mode {:o}", mode(&out));
+}

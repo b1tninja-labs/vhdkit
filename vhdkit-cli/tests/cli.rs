@@ -1111,7 +1111,11 @@ fn a_non_unicode_argument_is_a_usage_error_with_json() {
     assert_eq!(kind_of(&r), "usage");
 }
 
-#[cfg(windows)]
+/// `File::lock` and `File::unlock` are stable only since Rust 1.89 and std offers no other way to
+/// make a read fail after a successful open without `unsafe` (this crate forbids it), so the test
+/// is behind the `stable-tests` feature, which is off by default so that 1.85 compiles the tests
+/// (`docs/msrv.md`). Run it with `cargo test --features stable-tests`.
+#[cfg(all(windows, feature = "stable-tests"))]
 #[test]
 fn a_read_error_after_a_successful_open_is_io_exit_4() {
     let path = temp("locked-range.vhdx");

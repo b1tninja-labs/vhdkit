@@ -55,7 +55,15 @@ pub fn parse(
             let number = numbers.contains(&name);
             let value = it
                 .next()
-                .filter(|v| !number || v.parse::<u64>().is_ok())
+                // A value that looks like an option is a forgotten value, not a file called `--force`;
+                // a name that starts with dashes can be written `./--name`.
+                .filter(|v| {
+                    if number {
+                        v.parse::<u64>().is_ok()
+                    } else {
+                        !v.starts_with("--")
+                    }
+                })
                 .ok_or_else(|| {
                     Failure::usage(if number {
                         "option needs a number"

@@ -135,6 +135,10 @@ impl Sink {
             check_redirect(&file, opened)?;
             return Ok(Self::Stdout(file));
         }
+        // A trailing separator names a directory, which a file cannot replace.
+        if output.ends_with('/') || (cfg!(windows) && output.ends_with('\\')) {
+            return Err(Failure::usage("the output needs a file name"));
+        }
         let target = PathBuf::from(output);
         let name = target
             .file_name()

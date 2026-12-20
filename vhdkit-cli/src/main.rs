@@ -133,12 +133,19 @@ fn discard_partial() {
 /// Print the one line and exit; only the first caller ever prints.
 fn finish(line: &str, code: u8) -> ! {
     let mut done = OUTPUT.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut code = code;
     if !*done {
         *done = true;
         let mut out = std::io::stdout().lock();
-        let _ = out.write_all(line.as_bytes());
-        let _ = out.write_all(b"\n");
-        let _ = out.flush();
+        let written = out
+            .write_all(line.as_bytes())
+            .and_then(|()| out.write_all(b"\n"))
+            .and_then(|()| out.flush());
+        // A success that nobody could read is not one: the caller must not trust it.
+        if written.is_err() && code == 0 {
+            diagnostic("cannot write the output");
+            code = 4;
+        }
     }
     std::process::exit(i32::from(code));
 }

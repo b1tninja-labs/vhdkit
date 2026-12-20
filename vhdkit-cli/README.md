@@ -17,6 +17,9 @@ codes, the error line and the option rules hold for all three.
 - `--max-entries N`: the most payload block entries scanned to classify the disk type (default 4096). The scan stopping
   early gives `"disk_type":"undetermined"`, not an error.
 - Each option may appear once and takes a decimal number. `--` ends the options. Exactly one path is required.
+- A value option (`--output`, `--parent-dir`) never takes a value that starts with `--` (it is a forgotten value, a
+  usage error); write such a name as `./--name`. A `--output` ending in a separator names a directory and is refused.
+- If the one line on stdout cannot be written (a closed pipe), the run exits 4 even though the work succeeded.
 - stdout is exactly one line: a JSON object followed by a newline. Diagnostics go to stderr only, and never hold file
   bytes or the path.
 - The file is opened read-only, with share mode read, write and delete on Windows (it never blocks a running host), and

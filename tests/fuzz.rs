@@ -24,7 +24,8 @@
 //! - an opened chain is no deeper than the cap and asks the opener at most `cap` times.
 //!
 //! The only randomness is the xorshift generator below, seeded with a fixed constant per test, so a
-//! failure reproduces from the seed and iteration number printed by the panic hook.
+//! failure reproduces from the seed and iteration number printed by the panic hook. The
+//! `fuzz_exact_maxima_*` tests use no randomness: they place the largest aligned offsets.
 #![allow(
     clippy::many_single_char_names,
     clippy::cast_possible_truncation,
@@ -48,9 +49,11 @@ use common::{
 };
 use vhdkit::crc32c::checksum;
 use vhdkit::disk::{DEFAULT_MAX_CHAIN_DEPTH, Extent, Image, OpenOptions, ParentOpener};
+use vhdkit::header::Header;
 use vhdkit::inspect::{Limits, inspect};
 use vhdkit::log::ReplayLimits;
 use vhdkit::parent::Candidate;
+use vhdkit::region::RegionTable;
 use vhdkit::{ByteSource, Error};
 
 /// Wall-clock allowance for one case.
@@ -1295,6 +1298,104 @@ fn fuzz_generator_is_deterministic() {
         }
     }
     assert_eq!(h, 0xcab8_8a05_c8c5_7cea);
+}
+
+/// The largest offsets that are still aligned as their field requires, so that they pass every
+/// earlier check and only a checked sum refuses them. `boundary` draws `u64::MAX` and its
+/// neighbour, which the alignment or reserved-bit checks stop first.
+const MAX_MB_OFFSET: u64 = u64::MAX - (MB - 1);
+const MAX_SECTOR_OFFSET: u64 = u64::MAX - 4095;
+
+/// A BAT entry locating a block at `FileOffsetMB` 2^44-1 (byte offset `MAX_MB_OFFSET`, where a
+/// 1 MB block ends exactly at 2^64), in each present state, over each entry that locates contents.
+#[test]
+fn fuzz_exact_maxima_in_bat_entries() {
+    let past = Error::Invalid("BAT offset past the end of the file");
+    for (seed, differencing) in [
+        (fixed_like(), false),
+        (dynamic(), false),
+        (differencing(), true),
+    ] {
+        // (BAT index, a virtual offset whose plan reads that entry). 1 MB blocks, so payload
+        // index = block; block 1 of the differencing seed is partially present and reads the
+        // sector bitmap entry of chunk 0.
+        let mut targets: Vec<(usize, u64)> = (0..4).map(|b| (b, b as u64 * MB)).collect();
+        if differencing {
+            targets.push((seed.bitmap, MB));
+        }
+        for (index, at) in targets {
+            // 7 is refused before the offset is looked at outside a differencing image, and is
+            // not a sector bitmap state.
+            let states: &[u64] = if differencing && index != seed.bitmap {
+                &[6, 7]
+            } else {
+                &[6]
+            };
+            for &state in states {
+                let case = format!("{} bat[{index}] state {state}", seed.name);
+                let mut img = seed.img.clone();
+                put(&mut img, seed.bat + 8 * index, 8, state | MAX_MB_OFFSET);
+                let image = Image::open(&img[..], &OpenOptions::new()).expect("the BAT is lazy");
+                let first = image.plan_read(at, 4096).unwrap().next().unwrap();
+                assert_eq!(first, Err(past), "{case}: plan");
+                let mut buf = [0u8; 4096];
+                assert_eq!(image.read_at(at, &mut buf), Err(past), "{case}: read");
+                assert_eq!(
+                    image.validate_bat(1 << 16, 1 << 10),
+                    Err(past),
+                    "{case}: validate"
+                );
+                drive(&img, 0, &Stats::default());
+            }
+        }
+    }
+}
+
+/// The same for the other offsets that are summed with a length: both region-table offsets, the
+/// header's log offset and a log descriptor's file offset.
+#[test]
+fn fuzz_exact_maxima_in_region_and_log_offsets() {
+    // Each region entry, in both copies of the table.
+    for i in 0..2 {
+        let mut img = dynamic().img;
+        for t in [196608usize, 262144] {
+            put(&mut img, t + 16 + 32 * i + 16, 8, MAX_MB_OFFSET);
+            put(&mut img, t + 16 + 32 * i + 24, 4, MB);
+        }
+        reseal_all(&mut img, None);
+        let table: &[u8; 65536] = img[196608..262144].try_into().unwrap();
+        assert_eq!(
+            RegionTable::parse(table),
+            Err(Error::Invalid("region extent")),
+            "region entry {i}"
+        );
+        drive(&img, 0, &Stats::default());
+    }
+    // The header's LogOffset, with a 1 MB log.
+    let seed = logged();
+    let mut img = seed.img.clone();
+    for h in [65536usize, 131072] {
+        put(&mut img, h + 68, 4, MB);
+        put(&mut img, h + 72, 8, MAX_MB_OFFSET);
+    }
+    reseal_all(&mut img, seed.log_off);
+    let header: &[u8; 4096] = img[65536..65536 + 4096].try_into().unwrap();
+    assert_eq!(
+        Header::parse(header).unwrap().check_supported(),
+        Err(Error::Invalid("log extent"))
+    );
+    drive(&img, 0, &Stats::default());
+    // The file offset of the log's data descriptor: the 4 KB it writes ends exactly at 2^64.
+    let mut img = seed.img.clone();
+    let log = seed.log_off.unwrap();
+    put(&mut img, log + 80, 8, MAX_SECTOR_OFFSET);
+    reseal_entry(&mut img, log);
+    let replay = OpenOptions::new().with_log_replay(true);
+    assert_eq!(
+        Image::open(&img[..], &replay).err(),
+        Some(Error::Invalid("log descriptor extent"))
+    );
+    drive(&img, 0, &Stats::default());
 }
 
 /// Region offsets and lengths as the first region table lists them.

@@ -306,13 +306,18 @@ fn string_at(item: &[u8], offset: u32, len: u16) -> Result<String, Error> {
     if offset == 0 || len == 0 {
         return Err(Error::Invalid("parent locator offset or length is zero"));
     }
-    let start = usize::try_from(offset).map_err(|_| Error::Invalid("parent locator offset"))?;
-    let end = start
+    // One error for every way of leaving the item: on a 32-bit target `start + len` can overflow
+    // `usize`, which on a 64-bit one is only an end past the item.
+    let outside = Error::Invalid("parent locator entry outside the item");
+    let Ok(start) = usize::try_from(offset) else {
+        return Err(outside);
+    };
+    let Some(end) = start
         .checked_add(usize::from(len))
-        .ok_or(Error::Invalid("parent locator offset"))?;
-    if end > item.len() {
-        return Err(Error::Invalid("parent locator entry outside the item"));
-    }
+        .filter(|&end| end <= item.len())
+    else {
+        return Err(outside);
+    };
     if len % 2 != 0 {
         return Err(Error::Invalid("parent locator string length"));
     }

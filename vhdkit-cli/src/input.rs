@@ -19,6 +19,9 @@ pub struct FileSource {
     /// Device and inode, to recognise the file again (Windows uses share modes instead).
     #[cfg(unix)]
     pub id: (u64, u64),
+    /// Creation time, which tells a redirection onto this file from one onto another.
+    #[cfg(windows)]
+    pub created: u64,
 }
 
 /// Whether the text of a path names a Windows device, pipe or other non-file namespace. This is
@@ -117,6 +120,8 @@ impl FileSource {
                 use std::os::unix::fs::MetadataExt;
                 (meta.dev(), meta.ino())
             },
+            #[cfg(windows)]
+            created: std::os::windows::fs::MetadataExt::creation_time(&meta),
             file,
         })
     }

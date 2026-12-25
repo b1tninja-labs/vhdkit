@@ -1215,3 +1215,177 @@ fn an_output_file_is_not_readable_by_group_or_others() {
     assert_eq!(std::fs::read(&out).unwrap().len(), 16);
     assert_eq!(mode(&out) & 0o077, 0, "mode {:o}", mode(&out));
 }
+
+/// A handle that writes to the end of `path`, as the shell's `>>` gives.
+fn append_to(path: &Path) -> std::fs::File {
+    std::fs::OpenOptions::new().append(true).open(path).unwrap()
+}
+
+/// The exit code and stderr of a run whose standard output is `stdout`.
+fn redirected(args: &[&str], stdout: std::fs::File) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_vhdkit-cli"))
+        .args(args)
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Every command writes a line to standard output, so none may run with it on the image.
+#[test]
+fn no_command_appends_its_output_to_the_image() {
+    let d = dir();
+    let img = sample().0.build();
+    let p = put(&d, "a.vhdx", &img);
+    let link = d.join("hard-link.bin");
+    std::fs::hard_link(&p, &link).unwrap();
+    let out = d.join("out.bin");
+    let commands: [&[&str]; 3] = [
+        &["inspect", s(&p)],
+        &["blocks", s(&p)],
+        &[
+            "read",
+            "--offset",
+            "0",
+            "--length",
+            "16",
+            "--output",
+            s(&out),
+            s(&p),
+        ],
+    ];
+    for args in commands {
+        for target in [&p, &link] {
+            // `>>`, and `1<>`, which writes from the start.
+            let over = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(target)
+                .unwrap();
+            for stdout in [append_to(target), over] {
+                let (code, stderr) = redirected(args, stdout);
+                assert_eq!(code, 4, "{args:?} {stderr}");
+                assert!(stderr.contains("input files"), "{stderr}");
+                assert!(std::fs::read(&p).unwrap() == img, "{args:?} {target:?}");
+            }
+        }
+    }
+    assert_eq!(names(&d), ["a.vhdx", "hard-link.bin"]);
+}
+
+/// The error line is output too.
+#[test]
+fn a_failing_command_appends_no_error_line_to_the_image() {
+    let d = dir();
+    let junk = vec![0xA5u8; 4096];
+    let p = put(&d, "junk.vhdx", &junk);
+    let commands: [&[&str]; 4] = [
+        &["inspect", s(&p)],
+        &["blocks", s(&p)],
+        &["inspect", "--no-such-option", s(&p)],
+        &["no-such-command", s(&p)],
+    ];
+    for args in commands {
+        let (code, stderr) = redirected(args, append_to(&p));
+        assert_eq!(code, 4, "{args:?} {stderr}");
+        assert!(stderr.contains("input files"), "{stderr}");
+        assert!(std::fs::read(&p).unwrap() == junk, "{args:?}");
+    }
+}
+
+/// `>> image 2>&1`, and `2>> image` alone: nothing may be written to the image by either stream.
+#[test]
+fn diagnostics_are_not_appended_to_the_image_either() {
+    let d = dir();
+    let img = sample().0.build();
+    let p = put(&d, "a.vhdx", &img);
+    for command in ["inspect", "blocks"] {
+        let status = Command::new(env!("CARGO_BIN_EXE_vhdkit-cli"))
+            .args([command, s(&p)])
+            .stdout(Stdio::from(append_to(&p)))
+            .stderr(Stdio::from(append_to(&p)))
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(4), "{command}");
+        assert!(std::fs::read(&p).unwrap() == img, "{command}");
+        let out = Command::new(env!("CARGO_BIN_EXE_vhdkit-cli"))
+            .args([command, s(&p)])
+            .stderr(Stdio::from(append_to(&p)))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(4), "{command}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("input files"));
+        assert!(std::fs::read(&p).unwrap() == img, "{command}");
+    }
+}
+
+/// Every opened parent of a chain is an input too, under any of its names.
+#[test]
+fn no_command_appends_its_output_to_a_parent() {
+    let d = dir();
+    let parents = d.join("parents");
+    std::fs::create_dir(&parents).unwrap();
+    let (parent, child, _) = family(r".\parent.vhdx");
+    let target = put(&parents, "parent.vhdx", &parent);
+    let link = d.join("parent-link.bin");
+    std::fs::hard_link(&target, &link).unwrap();
+    let p = put(&d, "child.vhdx", &child);
+    let out = d.join("out.bin");
+    let commands: [&[&str]; 2] = [
+        &["blocks", "--parent-dir", s(&parents), s(&p)],
+        &[
+            "read",
+            "--offset",
+            "0",
+            "--length",
+            "16",
+            "--output",
+            s(&out),
+            "--parent-dir",
+            s(&parents),
+            s(&p),
+        ],
+    ];
+    for args in commands {
+        for to in [&target, &link] {
+            let (code, stderr) = redirected(args, append_to(to));
+            assert_eq!(code, 4, "{args:?} {stderr}");
+            assert!(stderr.contains("input files"), "{stderr}");
+            assert!(std::fs::read(&target).unwrap() == parent, "{args:?}");
+            assert!(std::fs::read(&p).unwrap() == child, "{args:?}");
+        }
+    }
+    assert!(!out.exists());
+}
+
+/// Another process writing the image (a running machine) does not stop a redirection elsewhere.
+#[test]
+fn stdout_to_another_file_works_while_the_image_is_being_written() {
+    let d = dir();
+    let p = put(&d, "a.vhdx", &sample().0.build());
+    let _writer = append_to(&p);
+    let report = d.join("report.json");
+    for args in [
+        ["inspect", s(&p)].as_slice(),
+        &["blocks", s(&p)],
+        &[
+            "read",
+            "--offset",
+            "0",
+            "--length",
+            "16",
+            "--output",
+            "-",
+            s(&p),
+        ],
+    ] {
+        let file = std::fs::File::create(&report).unwrap();
+        let (code, stderr) = redirected(args, file);
+        assert_eq!(code, 0, "{args:?} {stderr}");
+        assert!(std::fs::metadata(&report).unwrap().len() > 0);
+    }
+}

@@ -6,13 +6,36 @@ use std::fs::{File, OpenOptions};
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::chain::Opened;
-use crate::input::is_device;
+use crate::input::{FileSource, is_device};
 use crate::{Failure, PARTIAL};
 
 fn io(what: &str, e: &std::io::Error) -> Failure {
     Failure::io(format!("{what}: {}", e.kind()))
+}
+
+/// Set once standard output is found to be an input file: nothing may be written to it.
+pub static STDOUT_IS_INPUT: AtomicBool = AtomicBool::new(false);
+
+/// The same for standard error.
+pub static STDERR_IS_INPUT: AtomicBool = AtomicBool::new(false);
+
+/// A handle on standard error, to examine what it is redirected to.
+fn stderr_file() -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        Ok(File::from(
+            std::io::stderr().as_handle().try_clone_to_owned()?,
+        ))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        Ok(File::from(std::io::stderr().as_fd().try_clone_to_owned()?))
+    }
 }
 
 /// A handle on standard output that writes bytes unbuffered.
@@ -31,39 +54,77 @@ fn stdout_file() -> std::io::Result<File> {
     }
 }
 
-/// Refuse a redirection that writes into one of the images (`>>`, or `1<>`).
-fn check_redirect(stdout: &File, opened: &Opened) -> Result<(), Failure> {
-    let Ok(meta) = stdout.metadata() else {
-        return Ok(()); // A pipe or a console has no file to compare.
+/// Whether writing to `stream` writes into the opened `input`, found at `path`.
+fn writes_into(stream: &File, input: &FileSource, path: &Path) -> bool {
+    let Ok(meta) = stream.metadata() else {
+        return false; // A pipe or a console has no file to compare.
     };
     if !meta.is_file() {
-        return Ok(());
+        return false;
     }
-    let refused = || Failure::usage("standard output is, or may be, one of the input files");
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if opened.inputs.ids.contains(&(meta.dev(), meta.ino())) {
-            return Err(refused());
-        }
+        let _ = path;
+        (meta.dev(), meta.ino()) == input.id
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         // std gives no file identity on Windows. An open that shares no writing fails while any
-        // handle writes the file, which a redirection onto it would.
-        for path in &opened.inputs.paths {
-            if OpenOptions::new()
+        // handle writes the file, which a redirection onto it would. Another process writing the
+        // image does the same, so the creation times, equal for one file, must match too.
+        meta.creation_time() == input.created
+            && OpenOptions::new()
                 .read(true)
                 .share_mode(1 | 4)
                 .open(path)
                 .is_err()
-            {
-                return Err(refused());
-            }
+    }
+}
+
+/// Refuse a redirection (`>>`, or `1<>`) of standard output or error that writes into this input,
+/// and record which stream it is, so that the refusal is not written there either.
+pub fn check_streams(input: &FileSource, path: &Path) -> Result<(), Failure> {
+    let mut result = Ok(());
+    for (stream, is_input, message) in [
+        (
+            stdout_file(),
+            &STDOUT_IS_INPUT,
+            "standard output is, or may be, one of the input files",
+        ),
+        (
+            stderr_file(),
+            &STDERR_IS_INPUT,
+            "standard error is, or may be, one of the input files",
+        ),
+    ] {
+        if stream.is_ok_and(|s| writes_into(&s, input, path)) {
+            is_input.store(true, Ordering::Relaxed);
+            result = Err(Failure::usage(message));
         }
     }
-    Ok(())
+    result
+}
+
+/// [`check_streams`] for every argument that names a regular file, before the command line is even
+/// understood: an error line appended to the image corrupts it as much as a report does. The
+/// parents of a chain are checked as they are opened.
+pub fn check_arguments<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Result<(), Failure> {
+    let redirected = |stream: std::io::Result<File>| {
+        stream.and_then(|f| f.metadata()).is_ok_and(|m| m.is_file())
+    };
+    if !redirected(stdout_file()) && !redirected(stderr_file()) {
+        return Ok(());
+    }
+    let mut result = Ok(());
+    for arg in args {
+        let path = Path::new(arg);
+        if let Ok(input) = FileSource::open(path) {
+            result = result.and(check_streams(&input, path));
+        }
+    }
+    result
 }
 
 /// Whether the existing file starts with the VHDX file type identifier.
@@ -132,7 +193,6 @@ impl Sink {
                 ));
             }
             let file = stdout_file().map_err(|e| io("cannot write the output", &e))?;
-            check_redirect(&file, opened)?;
             return Ok(Self::Stdout(file));
         }
         // A trailing separator names a directory, which a file cannot replace.

@@ -3,7 +3,8 @@
 //!
 //! Every image is opened read-only. `inspect` never follows a parent; `blocks` and `read` follow one
 //! only inside a directory the caller names with `--parent-dir`. Nothing uses the network, and the
-//! only file ever written is the output of `read`. JSON goes to stdout and diagnostics to stderr.
+//! only file ever written is the output of `read`. JSON goes to stdout and diagnostics to stderr,
+//! neither of them when it is redirected onto an input.
 //!
 //! Exit codes: 0 ok, 2 `invalid` (any invalid, hostile or truncated structure, and an unsupported
 //! version), 3 `limit`, 4 `io` or `usage`. A panic is caught and reported as `invalid` with a fixed
@@ -153,7 +154,14 @@ fn finish(line: &str, code: u8) -> ! {
 /// One short line on stderr. A closed or broken stderr must not stop the JSON on stdout, which
 /// `eprintln!` would (it panics when the write fails).
 fn diagnostic(message: &str) {
-    let _ = writeln!(std::io::stderr(), "vhdkit-cli: {message}");
+    to_stderr(format_args!("vhdkit-cli: {message}"));
+}
+
+/// The only way to stderr: nothing is written to it when it is an input file.
+fn to_stderr(line: std::fmt::Arguments<'_>) {
+    if !output::STDERR_IS_INPUT.load(Ordering::Relaxed) {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
 }
 
 /// Where the JSON error line of a failure goes.
@@ -169,10 +177,15 @@ enum Report {
 fn fail(f: &Failure, report: Report) -> ! {
     discard_partial();
     diagnostic(&f.message);
+    let report = if output::STDOUT_IS_INPUT.load(Ordering::Relaxed) {
+        Report::Stderr
+    } else {
+        report
+    };
     match report {
         Report::Stdout => finish(&json::failure(f), f.code),
         Report::Stderr => {
-            let _ = writeln!(std::io::stderr(), "{}", json::failure(f));
+            to_stderr(format_args!("{}", json::failure(f)));
             std::process::exit(i32::from(f.code));
         }
     }
@@ -208,6 +221,7 @@ fn watchdog(command: &str, report: Report) {
 }
 
 fn run(args: &[String]) -> Result<Option<String>, Failure> {
+    output::check_arguments(args)?;
     #[cfg(debug_assertions)]
     test_fault("start");
     match args.first().map(String::as_str) {
@@ -226,11 +240,15 @@ fn main() -> ExitCode {
     // No panic message on stdout, and a short one on stderr.
     std::panic::set_hook(Box::new(|_| diagnostic("internal error")));
     // `args()` would panic on a non-Unicode argument, outside the handler below; report it instead.
-    let Ok(args) = std::env::args_os()
-        .skip(1)
-        .map(std::ffi::OsString::into_string)
+    let raw: Vec<_> = std::env::args_os().skip(1).collect();
+    let Ok(args) = raw
+        .iter()
+        .map(|a| a.clone().into_string())
         .collect::<Result<Vec<String>, _>>()
     else {
+        if let Err(f) = output::check_arguments(&raw) {
+            fail(&f, Report::Stdout);
+        }
         fail(
             &Failure::usage("an argument is not valid Unicode"),
             Report::Stdout,

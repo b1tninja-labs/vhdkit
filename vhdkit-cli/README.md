@@ -32,6 +32,19 @@ codes, the error line and the option rules hold for all three.
   error`). An internal 60 second deadline ends the process with an `io` error, `internal deadline exceeded`, if the
   work somehow outlasts it; the work is bounded by `--max-bytes`, so this is a backstop.
 
+### Redirection onto an input
+
+All three commands refuse, with a `usage` error, a stdout or stderr redirected onto an input (`>>`, `1<>`, `2>>`), by
+any name including a hard link: the image, anything else the command line names, and each parent that is opened. Nothing
+is written to the stream that is the input, so with stdout on it the error line goes to stderr, and with both
+(`>> image 2>&1`) only the exit code (4) reports it. The limits:
+
+- A parent that is not opened (no `--parent-dir`, or the run failed before reaching it) is not recognised.
+- `>` onto the image truncates it in the shell before this program starts and cannot be prevented.
+- A shell that writes the file itself (PowerShell's `>>`) gives this program a pipe, which cannot be checked.
+- Unix compares device and inode. Windows has no file identity in safe std: a file counts as the input when its
+  creation time equals the input's and the input cannot be opened sharing no writing.
+
 ### Exit codes
 
 | Code | `error.kind` | Meaning |
@@ -112,9 +125,7 @@ the exit code. A terminal is refused as stdout.
   or space.
 - The output may not be the image or an opened parent, whatever it is called. Unix compares device and inode. Windows
   has no file identity in safe std, so the existing output is opened sharing nothing, which fails for any file this run
-  (or any other process) holds open. A redirected stdout onto an input (`>>`) is refused too; on Windows that check
-  also refuses stdout to a file while another process is writing the image. `>` onto the image truncates it in the
-  shell before this program starts and cannot be prevented.
+  (or any other process) holds open. For a redirected stdout or stderr, see "Redirection onto an input".
 - For a differencing image read without `--parent-dir`, a range that needs the parent is refused before any output
   exists, and `--force` never replaces a VHDX file (it might be a parent this run never looked for).
 - The deadline is 60 seconds **without progress**, not in total.

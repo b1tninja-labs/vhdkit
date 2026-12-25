@@ -12,6 +12,7 @@ use vhdkit::parent::Candidate;
 
 use crate::Failure;
 use crate::input::{FileSource, is_device};
+use crate::output::check_streams;
 
 /// The files that were opened, kept so the output of `read` is never one of them.
 #[derive(Default)]
@@ -74,6 +75,7 @@ impl DirOpener<'_> {
                 Err(e) => return Err(cannot(e)),
             }
             let source = FileSource::open(&path).map_err(cannot)?;
+            check_streams(&source, &path)?;
             self.inputs.add(path, &source);
             return Ok(source);
         }

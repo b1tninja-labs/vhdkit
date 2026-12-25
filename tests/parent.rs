@@ -131,6 +131,26 @@ fn entry_outside_item_rejected() {
     assert!(ParentLocator::parse(&base).is_ok());
 }
 
+/// An offset and length that leave the item report one error on every target. `u32::MAX` plus a
+/// length overflows a 32-bit `usize` and does not overflow a 64-bit one.
+#[test]
+fn an_overlong_offset_reports_the_same_error_on_every_target() {
+    let base = item(&[("parent_linkage", LINK)]);
+    let past = u32::try_from(base.len()).unwrap();
+    for off in [past, u32::MAX - 1, u32::MAX] {
+        // The key offset at 20, then the value offset at 24.
+        for at in [20, 24] {
+            let mut b = base.clone();
+            b[at..at + 4].copy_from_slice(&off.to_le_bytes());
+            assert_eq!(
+                err(ParentLocator::parse(&b)),
+                Error::Invalid("parent locator entry outside the item"),
+                "offset {off:#x} at {at}"
+            );
+        }
+    }
+}
+
 #[test]
 fn count_larger_than_item_rejected_before_allocating() {
     let mut b = item(&[("parent_linkage", LINK)]);

@@ -327,7 +327,7 @@ impl<S: ByteSource> Image<S> {
     /// For each differencing file the locator's candidates go to the opener; the parent it returns
     /// is opened, its header `DataWriteGuid` must match the recorded linkage (2.6.2.6.3), and its
     /// logical sector size must equal the child's. The walk is iterative. Each file enters a
-    /// [`ChainGuard`] under its header **FileWriteGuid** (not its Virtual Disk ID: Windows gives a differencing child the same Virtual Disk ID and `DataWriteGuid` as its parent), so a file that names itself, or a cycle through
+    /// [`ChainGuard`] under its header **`FileWriteGuid`** (not its Virtual Disk ID: Windows gives a differencing child the same Virtual Disk ID and `DataWriteGuid` as its parent), so a file that names itself, or a cycle through
     /// several files, is an error, as is a chain deeper than `max_chain_depth`.
     ///
     /// # Errors

@@ -137,14 +137,23 @@ fn an_output_that_names_a_directory_is_refused() {
 #[test]
 fn a_success_line_that_cannot_be_written_is_not_exit_0() {
     let d = setup();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vhdkit-cli"))
-        .args(["inspect", "a.vhdx"])
-        .current_dir(&*d)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // The reader goes away before the process has started.
-    drop(child.stdout.take());
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vhdkit-cli"));
+    command.args(["inspect", "a.vhdx"]).current_dir(&*d);
+    // On Unix the reader is gone before the process starts, so there is no race with its write.
+    #[cfg(unix)]
+    let mut child = {
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(reader);
+        let writer = std::os::fd::OwnedFd::from(writer);
+        command.stdout(Stdio::from(writer)).spawn().unwrap()
+    };
+    // Windows: the reader goes away before the process has got as far as writing.
+    #[cfg(not(unix))]
+    let mut child = {
+        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+        drop(child.stdout.take());
+        child
+    };
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(4));
 }

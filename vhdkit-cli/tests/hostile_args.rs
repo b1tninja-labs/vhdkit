@@ -112,13 +112,13 @@ fn a_text_option_never_takes_an_option_as_its_value() {
     assert_eq!(files(&d), ["--force", "a.vhdx"]);
 }
 
-/// A trailing separator names a directory; it must not create a file of that name.
+/// A trailing separator, or a final `.`, names a directory; it must not create a file of that name.
 #[test]
 fn an_output_that_names_a_directory_is_refused() {
     let d = setup();
-    let mut spellings = vec!["newdir/"];
+    let mut spellings = vec!["newdir/", "newdir/.", "newdir/./"];
     if cfg!(windows) {
-        spellings.push("newdir\\");
+        spellings.extend(["newdir\\", "newdir\\."]);
     }
     for out in spellings {
         let (code, text, _) = run_in(

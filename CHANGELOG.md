@@ -5,7 +5,8 @@
 - `vhdkit`: a parent locator string outside its item is reported with the same `Error::Invalid` text on 32-bit and
   64-bit targets.
 - `vhdkit-cli`: `inspect`, `blocks` and `read` refuse a standard output or standard error redirected onto an input
-  image (`>>`, `1<>`), including an opened parent; before, JSON or error lines were appended to the image.
+  image (`>>`, `1<>`), including an opened parent, or one that cannot be opened for reading; before, JSON or error lines were appended to
+  the image.
 - `vhdkit-cli`: a value option rejects a value that starts with `--`, and an `--output` that names a directory is a
   usage error.
 - `vhdkit-cli`: `inspect` exits 4, not 0, when its one line cannot be written.

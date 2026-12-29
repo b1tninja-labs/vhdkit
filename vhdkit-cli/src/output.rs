@@ -9,7 +9,7 @@ use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::chain::Opened;
-use crate::input::{FileSource, is_device};
+use crate::input::is_device;
 use crate::{Failure, PARTIAL};
 
 fn io(what: &str, e: &std::io::Error) -> Failure {
@@ -54,19 +54,27 @@ fn stdout_file() -> std::io::Result<File> {
     }
 }
 
-/// Whether writing to `stream` writes into the opened `input`, found at `path`.
-fn writes_into(stream: &File, input: &FileSource, path: &Path) -> bool {
+/// Whether writing to `stream` writes into the input at `path`. The input is examined by its path
+/// and never needs to be opened for reading, so one that this process cannot open (held without
+/// read sharing, or unreadable) is still recognised before the error saying so is written.
+fn writes_into(stream: &File, path: &Path) -> bool {
     let Ok(meta) = stream.metadata() else {
         return false; // A pipe or a console has no file to compare.
     };
-    if !meta.is_file() {
+    // The device test comes first: even the metadata of a pipe name connects to its server.
+    if !meta.is_file() || is_device(path) {
+        return false;
+    }
+    let Ok(input) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !input.is_file() {
         return false;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let _ = path;
-        (meta.dev(), meta.ino()) == input.id
+        (meta.dev(), meta.ino()) == (input.dev(), input.ino())
     }
     #[cfg(windows)]
     {
@@ -74,7 +82,7 @@ fn writes_into(stream: &File, input: &FileSource, path: &Path) -> bool {
         // std gives no file identity on Windows. An open that shares no writing fails while any
         // handle writes the file, which a redirection onto it would. Another process writing the
         // image does the same, so the creation times, equal for one file, must match too.
-        meta.creation_time() == input.created
+        meta.creation_time() == input.creation_time()
             && OpenOptions::new()
                 .read(true)
                 .share_mode(1 | 4)
@@ -85,7 +93,7 @@ fn writes_into(stream: &File, input: &FileSource, path: &Path) -> bool {
 
 /// Refuse a redirection (`>>`, or `1<>`) of standard output or error that writes into this input,
 /// and record which stream it is, so that the refusal is not written there either.
-pub fn check_streams(input: &FileSource, path: &Path) -> Result<(), Failure> {
+pub fn check_streams(path: &Path) -> Result<(), Failure> {
     let mut result = Ok(());
     for (stream, is_input, message) in [
         (
@@ -99,13 +107,16 @@ pub fn check_streams(input: &FileSource, path: &Path) -> Result<(), Failure> {
             "standard error is, or may be, one of the input files",
         ),
     ] {
-        if stream.is_ok_and(|s| writes_into(&s, input, path)) {
+        if stream.is_ok_and(|s| writes_into(&s, path)) {
             is_input.store(true, Ordering::Relaxed);
             result = Err(Failure::usage(message));
         }
     }
     result
 }
+
+/// The words that may come first and are not paths.
+const COMMANDS: [&str; 3] = ["inspect", "blocks", "read"];
 
 /// [`check_streams`] for every argument that names a regular file, before the command line is even
 /// understood: an error line appended to the image corrupts it as much as a report does. The
@@ -117,12 +128,13 @@ pub fn check_arguments<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Result<(), Fail
     if !redirected(stdout_file()) && !redirected(stderr_file()) {
         return Ok(());
     }
+    // `inspect a.vhdx > inspect` is not a redirection onto an input.
+    let command = args
+        .first()
+        .is_some_and(|a| COMMANDS.iter().any(|c| a.as_ref() == *c));
     let mut result = Ok(());
-    for arg in args {
-        let path = Path::new(arg);
-        if let Ok(input) = FileSource::open(path) {
-            result = result.and(check_streams(&input, path));
-        }
+    for arg in &args[usize::from(command)..] {
+        result = result.and(check_streams(Path::new(arg)));
     }
     result
 }
@@ -195,8 +207,10 @@ impl Sink {
             let file = stdout_file().map_err(|e| io("cannot write the output", &e))?;
             return Ok(Self::Stdout(file));
         }
-        // A trailing separator names a directory, which a file cannot replace.
-        if output.ends_with('/') || (cfg!(windows) && output.ends_with('\\')) {
+        // A trailing separator or a final `.` names a directory, which a file cannot replace.
+        // `Path::file_name` drops both, so look at the text.
+        let separator = |c| c == '/' || (cfg!(windows) && c == '\\');
+        if matches!(output.rsplit(separator).next(), Some("" | ".")) {
             return Err(Failure::usage("the output needs a file name"));
         }
         let target = PathBuf::from(output);

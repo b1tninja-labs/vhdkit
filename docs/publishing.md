@@ -53,8 +53,11 @@ for `v0.1.1`):
 
 ## A release
 
-Bump `version` in both `Cargo.toml` files to the same value, commit, tag `v<version>` and push the tag. The workflow
-checks the tag against both versions, runs the checks of `ci`, waits for the `release` environment approval, gets a
+Bump `version` in both `Cargo.toml` files to the same value, and the `vhdkit` requirement in
+`vhdkit-cli/Cargo.toml` with it, refresh the three tracked `Cargo.lock` files, date the `CHANGELOG.md` section, commit, tag `v<version>` and push the tag. The workflow
+checks the tag against both versions, runs part of the checks of `ci` (fmt, clippy, debug tests and, for the library,
+docs, on Linux only; not Rust 1.85, Windows, the CLI release or `stable-tests` runs, the `no_std` build or
+`vhdkit-allocprobe`, so check `ci` is green on the commit before tagging), waits for the `release` environment approval, gets a
 30-minute token and publishes the library, waits for the index, then publishes the front end. A published version
 cannot be deleted, only yanked.
 

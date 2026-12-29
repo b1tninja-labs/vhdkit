@@ -8,7 +8,8 @@
   image (`>>`, `1<>`), including an opened parent; before, JSON or error lines were appended to the image.
 - `vhdkit-cli`: a value option rejects a value that starts with `--`, and an `--output` that names a directory is a
   usage error.
-- `vhdkit-cli`: `inspect` exits 4, not 0, when its one line cannot be written.
+- `vhdkit-cli`: `inspect`, and `read --output FILE`, exit 4, not 0, when the success line cannot be written (`read` has
+  already published the output file by then).
 
 ## 0.1.1 (2026-12-14)
 

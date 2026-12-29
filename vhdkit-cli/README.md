@@ -18,7 +18,8 @@ codes, the error line and the option rules hold for all three.
   early gives `"disk_type":"undetermined"`, not an error.
 - Each option may appear once and takes a decimal number. `--` ends the options. Exactly one path is required.
 - A value option (`--output`, `--parent-dir`) never takes a value that starts with `--` (it is a forgotten value, a
-  usage error); write such a name as `./--name`. A `--output` ending in a separator names a directory and is refused.
+  usage error); write such a name as `./--name`. A `--output` ending in a
+  separator or in a `.` component names a directory and is refused.
 - If the one line on stdout cannot be written (a closed pipe), the run exits 4 even though the work succeeded.
 - stdout is exactly one line: a JSON object followed by a newline. Diagnostics go to stderr only, and never hold file
   bytes or the path.
@@ -43,7 +44,8 @@ is written to the stream that is the input, so with stdout on it the error line 
 - `>` onto the image truncates it in the shell before this program starts and cannot be prevented.
 - A shell that writes the file itself (PowerShell's `>>`) gives this program a pipe, which cannot be checked.
 - Unix compares device and inode. Windows has no file identity in safe std: a file counts as the input when its
-  creation time equals the input's and the input cannot be opened sharing no writing.
+  creation time equals the input's and the input cannot be opened sharing no writing. Inputs are examined by path, so one
+  that cannot be opened for reading is still recognised. The command word itself is not taken as a path.
 
 ### Exit codes
 

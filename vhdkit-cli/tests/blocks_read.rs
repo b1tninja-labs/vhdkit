@@ -1389,3 +1389,70 @@ fn stdout_to_another_file_works_while_the_image_is_being_written() {
         assert!(std::fs::metadata(&report).unwrap().len() > 0);
     }
 }
+
+/// A handle that appends to `path` and lets nobody else read it, so that this program cannot open
+/// the file to examine it.
+fn append_unreadable(path: &Path) -> std::fs::File {
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    let file = options.open(path).unwrap();
+    // Root can open it anyway, and then the ordinary refusal applies.
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o200)).unwrap();
+    file
+}
+
+/// Undo [`append_unreadable`], after its handle is gone.
+fn readable_again(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    std::fs::read(path).unwrap()
+}
+
+/// An input that cannot be opened is still an input: the line saying so must not be appended to it.
+#[test]
+fn an_input_that_cannot_be_opened_gets_no_error_line() {
+    let d = dir();
+    let img = sample().0.build();
+    let p = put(&d, "a.vhdx", &img);
+    for command in ["inspect", "blocks"] {
+        let (code, stderr) = redirected(&[command, s(&p)], append_unreadable(&p));
+        assert_eq!(code, 4, "{command} {stderr}");
+        assert!(stderr.contains("input files"), "{stderr}");
+        assert!(readable_again(&p) == img, "{command}");
+    }
+}
+
+/// The same for a parent.
+#[test]
+fn a_parent_that_cannot_be_opened_gets_no_error_line() {
+    let d = dir();
+    let (parent, child, _) = family(r".\parent.vhdx");
+    let target = put(&d, "parent.vhdx", &parent);
+    let p = put(&d, "child.vhdx", &child);
+    let args = ["blocks", "--parent-dir", s(&d), s(&p)];
+    let (code, stderr) = redirected(&args, append_unreadable(&target));
+    assert_eq!(code, 4, "{stderr}");
+    assert!(stderr.contains("input files"), "{stderr}");
+    assert!(readable_again(&target) == parent);
+}
+
+/// The command word is not a file the command line names, so a report may be saved under it.
+#[test]
+fn stdout_to_a_file_named_like_the_command_works() {
+    let d = dir();
+    let p = put(&d, "a.vhdx", &sample().0.build());
+    for command in ["inspect", "blocks"] {
+        let report = std::fs::File::create(d.join(command)).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_vhdkit-cli"))
+            .args([command, s(&p)])
+            .current_dir(&*d)
+            .stdout(Stdio::from(report))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{command}");
+        assert!(std::fs::metadata(d.join(command)).unwrap().len() > 0);
+    }
+}

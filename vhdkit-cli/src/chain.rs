@@ -70,12 +70,12 @@ impl DirOpener<'_> {
                 Ok(m) if m.is_symlink() => {
                     return Err(Failure::io("a parent file in --parent-dir is a link"));
                 }
-                Ok(_) => {}
+                // Before the open, which may fail on the very file a stream is redirected onto.
+                Ok(_) => check_streams(&path)?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(cannot(e)),
             }
             let source = FileSource::open(&path).map_err(cannot)?;
-            check_streams(&source, &path)?;
             self.inputs.add(path, &source);
             return Ok(source);
         }

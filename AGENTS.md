@@ -11,8 +11,8 @@ research, ROADMAP), which overrides the earlier "plan only, no scaffold" rule, e
 before. The crate is a no-I/O core, `no_std` with `alloc`; the caller supplies bytes through `ByteSource`.
 
 Published on crates.io: `vhdkit` 0.1.0 (2026-12-05) and 0.1.1 (2026-12-14), and the separate package `vhdkit-cli`
-(same two versions); `vhdkit-allocprobe` is never published (`docs/publishing.md`). `vhdkit-cli` has three commands,
-`inspect`, `blocks` and `read`.
+(same two versions); `vhdkit-allocprobe` is never published (`docs/publishing.md`). `vhdkit-cli` has five commands,
+`inspect`, `blocks`, `read`, and, not yet published, `import` and `child`.
 
 ## Commands
 
@@ -25,7 +25,7 @@ Run from this directory, never from `D:\code`:
 
 `python -m projecthub shells verify --rust D:/code/vhdkit` runs the gate set in one pass. CI also builds on Rust 1.85.
 Do not raise `rust-version` without updating `clippy.toml`, `docs/msrv.md` and CI together. Add no dependency without
-reading its licence and saying why; there is none today.
+reading its licence and saying why; the library has none, and `vhdkit-cli` has only `getrandom` (`docs/publishing.md`).
 
 ## Invariants
 

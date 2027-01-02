@@ -145,6 +145,8 @@ impl ByteSource for FileSource {
         if end > self.len {
             return Err(Error::Truncated);
         }
+        // A long copy of zeros writes nothing: the reads are its progress.
+        crate::PROGRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut done = 0usize;
         while done < buf.len() {
             match self.read_some(&mut buf[done..], offset + done as u64) {

@@ -25,7 +25,7 @@ pub struct Inputs {
 }
 
 impl Inputs {
-    fn add(&mut self, path: PathBuf, source: &FileSource) {
+    pub fn add(&mut self, path: PathBuf, source: &FileSource) {
         self.paths.push(path);
         #[cfg(unix)]
         self.ids.push(source.id);
@@ -36,7 +36,7 @@ impl Inputs {
 
 /// The final component of a parent path from an image, or `None` when it is not a plain file name.
 /// Both separators split, whatever the host.
-fn file_name(path: &str) -> Option<&str> {
+pub fn file_name(path: &str) -> Option<&str> {
     let name = path.rsplit(['\\', '/']).next()?;
     let plain = !name.is_empty()
         && name != "."

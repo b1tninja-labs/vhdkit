@@ -3,13 +3,14 @@
 A child-process front end of `vhdkit::inspect` for a caller that must not load an image parser in its own process (a
 privileged broker looking at an untrusted file). `inspect` makes one bounded, read-only inspection of one VHDX file and
 prints one line of JSON; `blocks` prints the allocation map of the virtual disk; `read` extracts bytes of the virtual
-disk. Images are only ever opened read-only. It is a separate crate so the `vhdkit` library
+disk; `import` makes a new VHDX image from a raw disk file and `child` an empty differencing child of a parent (both
+not yet published; **Windows has not opened an image they make**). Inputs are only ever opened read-only. It is a separate crate so the `vhdkit` library
 keeps `unsafe` forbidden and no I/O. Both crates are published on crates.io (0.1.0 on 2026-12-05, 0.1.1 on 2026-12-14).
 
 ## Contract
 
-The three commands are `inspect`, `blocks` and `read`. This section, up to "`blocks`", is about `inspect`; the exit
-codes, the error line and the option rules hold for all three.
+The commands are `inspect`, `blocks`, `read`, `import` and `child`. This section, up to "`blocks`", is about `inspect`;
+the exit codes, the error line and the option rules hold for all five.
 
     vhdkit-cli inspect [--max-bytes N] [--max-entries N] <path>
 
@@ -35,8 +36,8 @@ codes, the error line and the option rules hold for all three.
 
 ### Redirection onto an input
 
-All three commands refuse, with a `usage` error, a stdout or stderr redirected onto an input (`>>`, `1<>`, `2>>`), by
-any name including a hard link: the image, anything else the command line names, and each parent that is opened. Nothing
+Every command refuses, with a `usage` error, a stdout or stderr redirected onto an input (`>>`, `1<>`, `2>>`), by
+any name including a hard link: the image or raw file, anything else the command line names, and each parent that is opened. Nothing
 is written to the stream that is the input, so with stdout on it the error line goes to stderr, and with both
 (`>> image 2>&1`) only the exit code (4) reports it. The limits:
 
@@ -51,7 +52,7 @@ is written to the stream that is the input, so with stdout on it the error line 
 
 | Code | `error.kind` | Meaning |
 |---|---|---|
-| 0 | none (`"ok":true`) | inspected |
+| 0 | none (`"ok":true`) | done |
 | 2 | `invalid` | any invalid, hostile, corrupt or truncated structure, an unsupported version or unknown required item, and a caught panic |
 | 3 | `limit` | a cap was reached (`--max-bytes`, or a structure count over a limit) |
 | 4 | `io` or `usage` | the file could not be opened or read, is not a regular file, the deadline passed, or the command line is wrong |
@@ -134,6 +135,52 @@ the exit code. A terminal is refused as stdout.
 - An image whose log needs replaying is refused (`unsupported log replay required`), by `blocks` too.
 - An image that is being written while it is read (a running machine) can give an inconsistent copy. Nothing detects it.
 
+### `import`
+
+    vhdkit-cli import --output FILE [--block-size N] [--logical-sector-size N] [--physical-sector-size N]
+                      [--fixed] [--force] <raw>
+
+Makes a new VHDX image whose virtual disk holds the bytes of the file `<raw>`; the virtual size is its length, which
+must be a positive multiple of the logical sector size and at most 64 TiB (else `invalid`). Nothing is padded.
+
+- `--block-size N`: a power of two from 1048576 to 268435456 bytes, default 33554432 (32 MiB).
+- `--logical-sector-size`, `--physical-sector-size`: 512 or 4096; default 512 and 4096.
+- `--fixed`: every block is allocated. The default is dynamic, where a block that is all zeros is not allocated.
+- The success line is
+  `{"ok":true,"virtual_size":N,"block_size":N,"virtual_disk_id":"...","data_write_guid":"...","file_write_guid":"..."}`.
+- A raw file that is written while it is read gives an inconsistent copy. Nothing detects it.
+
+### `child`
+
+    vhdkit-cli child --output FILE [--block-size N] [--parent-dir DIR] [--force] <parent>
+
+Makes an empty differencing child of the VHDX image `<parent>`: it reads as its parent does. **Do not write to the
+parent afterwards; that breaks every child of it**, and nothing here can protect it.
+
+- `--block-size N`: as for `import`, default 2097152 (2 MiB). The virtual size, disk ID and sector sizes are the
+  parent's.
+- A parent that is itself differencing needs `--parent-dir`, with the rules below. A parent or ancestor with a pending
+  log is refused, and so is a chain that the child would make longer than 64 files (`limit`).
+- The child records where the parent is, with links resolved: `relative_path` from the child's directory, `\`
+  separated, and on Windows `absolute_win32_path` with the `\\?\` prefix that the specification requires (files written
+  by Windows omit it; whether Windows accepts it here has not been checked). There is no `volume_path`. A parent on
+  another drive or share has no relative path. Off Windows only the relative path is recorded, so the child has no
+  absolute path. A parent whose file name `--parent-dir` would not accept is refused (`usage`).
+- The success line is
+  `{"ok":true,"virtual_size":N,"block_size":N,"data_write_guid":"...","file_write_guid":"...","parent_linkage":"..."}`.
+  `inspect` shows the recorded paths.
+
+### The output of `import` and `child`
+
+- The new GUIDs are random bytes from the operating system (the `getrandom` crate).
+- `--output` must name a file; `-` is refused. The image is written as `FILE.partial-<pid>` beside `FILE`, flushed to
+  disk and renamed when complete. A failure, a panic or the deadline removes the partial file; a killed process leaves
+  it, under that name, never as `FILE`. On Unix it is created with mode 0600. The directory itself is not synced.
+- An existing `FILE` is refused without `--force`. `--force` replaces it, never writing into it, but **never replaces a
+  VHDX file**, which may be the parent of an image this run cannot know about: remove it first. The other refusals of
+  `read` hold: a directory, link, device or pipe, an input by any name, and (Windows) a `:` or a trailing dot or space.
+- The deadline is 60 seconds **without progress**, not in total.
+
 ### Parents: `--parent-dir`
 
 Without it no parent is opened. With it, the whole chain is opened, and each parent must be a file **directly inside
@@ -144,7 +191,7 @@ parent that is a link is refused. The library checks the parent's `data_write_gu
 size, and caps the chain at 64. As the linkage cannot tell members of one Windows-written family apart (see below), DIR
 should hold only the parents you mean. A parent not found is an `io` error.
 
-For `blocks` and `read`, a range outside the virtual disk and a missing option are `usage` errors, and a parent needed
+For `blocks`, `read` and `child`, a range outside the virtual disk and a missing option are `usage` errors, and a parent needed
 but not allowed is `usage`.
 
 ### GUID text
@@ -199,7 +246,7 @@ Run from this directory:
 
 `tests/cli.rs` runs the binary as a child process over derived images and checks the contract above, including that the
 file is not modified and a truncation and bit-flip sweep through the process boundary. `tests/blocks_read.rs` covers
-`blocks` and `read` (and `tests/special_files.rs` the paths that are not regular files): partial outputs, the input-as-output refusals (a parent too), hostile parent names, the run cap,
+`blocks` and `read`, `tests/import_child.rs` covers `import` and `child` (and `tests/special_files.rs` the paths that are not regular files): partial outputs, the input-as-output refusals (a parent too), hostile parent names, the run cap,
 the deadline, every escaped character class and, on Windows, that no spelling of a named pipe connects to it (it starts
 a PowerShell pipe server). Minimum supported Rust version 1.85.
 

@@ -1,15 +1,16 @@
-//! `vhdkit-cli inspect | blocks | read`: a child-process front end of [`vhdkit`] for callers that
+//! `vhdkit-cli inspect | blocks | read | import | child`: a child-process front end of [`vhdkit`] for callers that
 //! must not load an image parser in-process (a privileged broker looking at untrusted files).
 //!
-//! Every image is opened read-only. `inspect` never follows a parent; `blocks` and `read` follow one
-//! only inside a directory the caller names with `--parent-dir`. Nothing uses the network, and the
-//! only file ever written is the output of `read`. JSON goes to stdout and diagnostics to stderr,
-//! neither of them when it is redirected onto an input.
+//! Every input is opened read-only. `inspect` never follows a parent; `blocks`, `read` and `child`
+//! follow one only inside a directory the caller names with `--parent-dir`. Nothing uses the
+//! network, and the only file ever written is the output of `read`, `import` or `child`, which is a
+//! new file. JSON goes to stdout and diagnostics to stderr, neither of them when it is redirected
+//! onto an input.
 //!
 //! Exit codes: 0 ok, 2 `invalid` (any invalid, hostile or truncated structure, and an unsupported
 //! version), 3 `limit`, 4 `io` or `usage`. A panic is caught and reported as `invalid` with a fixed
-//! message. An internal deadline of [`DEADLINE`] ends the process with `io` (for `read` it is the
-//! longest time without progress).
+//! message. An internal deadline of [`DEADLINE`] ends the process with `io` (for `read`, `import`
+//! and `child` it is the longest time without progress).
 //!
 //! # GUID text and identity
 //!
@@ -22,11 +23,13 @@
 mod args;
 mod blocks;
 mod chain;
+mod create;
 mod input;
 mod inspect_cmd;
 mod json;
 mod output;
 mod read;
+mod store;
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -44,10 +47,10 @@ const DEADLINE: Duration = Duration::from_secs(60);
 /// line has been written.
 static OUTPUT: Mutex<bool> = Mutex::new(false);
 
-/// The partial output file of `read`, removed by whoever ends the process before it is published.
+/// The partial output file of `read`, `import` or `child`, removed by whoever ends the process before it is published.
 static PARTIAL: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// Counts the steps of a `read`, so its deadline is one of no progress rather than of total time.
+/// Counts the steps of a copy or a creation, so its deadline is one of no progress rather than of total time.
 static PROGRESS: AtomicU64 = AtomicU64::new(0);
 
 /// Why the run failed: the JSON kind, the exit code and a short message that never holds file bytes,
@@ -121,7 +124,7 @@ fn deadline() -> Duration {
     DEADLINE
 }
 
-/// Remove the partial output of `read`, if one exists.
+/// Remove the partial output, if one exists.
 fn discard_partial() {
     let mut partial = PARTIAL.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(p) = partial.take() {
@@ -191,10 +194,10 @@ fn fail(f: &Failure, report: Report) -> ! {
     }
 }
 
-/// The deadline thread. `inspect` and `blocks` have a total deadline; `read`, whose size the caller
-/// chooses, ends only after a whole deadline without progress.
+/// The deadline thread. `inspect` and `blocks` have a total deadline; `read`, `import` and `child`,
+/// whose size the caller chooses, end only after a whole deadline without progress.
 fn watchdog(command: &str, report: Report) {
-    let stall_only = command == "read";
+    let stall_only = matches!(command, "read" | "import" | "child");
     let streaming = command == "blocks";
     std::thread::spawn(move || {
         loop {
@@ -228,10 +231,15 @@ fn run(args: &[String]) -> Result<Option<String>, Failure> {
         Some("inspect") => inspect_cmd::run(&args[1..]).map(Some),
         Some("blocks") => blocks::run(&args[1..]).map(|()| None),
         Some("read") => read::run(&args[1..]),
+        Some("import") => create::run_import(&args[1..]).map(Some),
+        Some("child") => create::run_child(&args[1..]).map(Some),
         _ => Err(Failure::usage(
             "usage: vhdkit-cli inspect [--max-bytes N] [--max-entries N] <path> | blocks \
              [--max-runs N] [--parent-dir DIR] <path> | read --offset N --length N --output FILE \
-             [--force] [--max-length N] [--parent-dir DIR] <path>",
+             [--force] [--max-length N] [--parent-dir DIR] <path> | import --output FILE \
+             [--block-size N] [--logical-sector-size N] [--physical-sector-size N] [--fixed] \
+             [--force] <raw> | child --output FILE [--block-size N] [--force] [--parent-dir DIR] \
+             <parent>",
         )),
     }
 }

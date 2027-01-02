@@ -14,7 +14,7 @@ Source for the Trusted Publishing facts: the crates.io page <https://crates.io/d
 | Package | Directory | Published? | Why |
 |---|---|---|---|
 | `vhdkit` | `.` | yes, first | the library; `no_std` with `alloc`, no dependencies |
-| `vhdkit-cli` | `vhdkit-cli/` | yes, second | the command-line front end; depends on `vhdkit` |
+| `vhdkit-cli` | `vhdkit-cli/` | yes, second | the command-line front end; depends on `vhdkit` (feature `write`) and `getrandom` |
 | `vhdkit-allocprobe` | `vhdkit-allocprobe/` | never | a test-only crate holding the one `unsafe` impl (a counting allocator) |
 
 `vhdkit-cli` and `vhdkit-allocprobe` are separate packages inside the library's directory, not members of a workspace
@@ -50,6 +50,19 @@ for `v0.1.1`):
 1. On crates.io, for each of `vhdkit` and `vhdkit-cli`: Settings, Trusted Publishing: repository owner
    `b1tninja-labs`, repository `vhdkit`, workflow `release.yml`, environment `release`.
 2. On GitHub: Settings, Environments: `release` exists, with required reviewers.
+
+## The `write` requirement and `getrandom` (2027-01-01)
+
+Since `import` and `child`, `vhdkit-cli` needs `vhdkit` with the feature `write`, which the published 0.1.1 does not
+have. So the next release of `vhdkit-cli` needs a new `vhdkit` published first, and the requirement in
+`vhdkit-cli/Cargo.toml` raised to that version. `release.yml` already publishes in that order and needs no change; its
+tag check does not look at the requirement. Until then `cargo package --list` works (what the workflow runs before
+publishing), while a full `cargo package` or `cargo publish` of the front end fails with "`vhdkit` does not have that
+feature" (seen on 2027-01-01). `release.yml` does not run the library's `--features write` tests; `ci.yml` does.
+
+`getrandom` 0.3 (MIT OR Apache-2.0, minimum Rust 1.63; with `cfg-if` and, on Unix, `libc`, both MIT OR Apache-2.0) was
+added for the new GUIDs: `std` has no random generator and `unsafe` is forbidden in `vhdkit-cli`. The library still
+has no dependencies.
 
 ## A release
 

@@ -10,9 +10,9 @@ The directory was plan-only on 2026-12-02. On 2026-12-03 the owner asked for the
 research, ROADMAP), which overrides the earlier "plan only, no scaffold" rule, exactly as it did for `rdpkit` the day
 before. The crate is a no-I/O core, `no_std` with `alloc`; the caller supplies bytes through `ByteSource`.
 
-Published on crates.io: `vhdkit` 0.1.0 (2026-12-05) and 0.1.1 (2026-12-14), and the separate package `vhdkit-cli`
-(same two versions); `vhdkit-allocprobe` is never published (`docs/publishing.md`). `vhdkit-cli` has five commands,
-`inspect`, `blocks`, `read`, and, prepared as 0.2.0 and not yet published, `import` and `child`.
+Published on crates.io: `vhdkit` 0.1.0 (2026-12-05), 0.1.1 (2026-12-14) and 0.2.0 (2027-01-02), and the separate package
+`vhdkit-cli` (same versions); `vhdkit-allocprobe` is never published (`docs/publishing.md`). `vhdkit-cli` has five commands,
+`inspect`, `blocks`, `read`, `import` and `child`.
 
 ## Commands
 

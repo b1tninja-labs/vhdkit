@@ -4,7 +4,8 @@
 coordinating session, which also reported adding the Trusted Publisher entries. `vhdkit` and `vhdkit-cli` 0.1.1
 were published on 2026-12-14 by `release.yml` on the tag `v0.1.1` through Trusted Publishing: crates.io records both
 versions as published by GitHub Actions run 49228308518 on the commit `e596618` (read from the crates.io API on
-2026-12-19), so the Trusted Publisher entries work. A release is a tag push. This page follows `rdpkit`'s `docs/publishing.md`.
+2026-12-19), so the Trusted Publisher entries work. 0.2.0 of both followed on 2027-01-02, by `release.yml` run 53270170104 on the tag `v0.2.0` (commit `793f934`).
+A release is a tag push. This page follows `rdpkit`'s `docs/publishing.md`.
 
 Source for the Trusted Publishing facts: the crates.io page <https://crates.io/docs/trusted-publishing>, read
 2026-12-05 by the coordinating session (RFC 3691 is the design). Re-read it before relying on a detail.

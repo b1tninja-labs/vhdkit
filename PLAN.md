@@ -1,7 +1,7 @@
 # vhdkit: a read-only reader for VHDX virtual disks (legacy VHD decided out), built from the specification
 
 Status: **scaffolded 2026-12-03 at the owner's request; M0 to M4 built, M5 open, unsequenced; published on crates.io as
-`vhdkit` and `vhdkit-cli` 0.1.0 (2026-12-05) and 0.1.1 (2026-12-14).** The plan was written
+`vhdkit` and `vhdkit-cli` 0.1.0 (2026-12-05), 0.1.1 (2026-12-14) and 0.2.0 (2027-01-02).** The plan was written
 2026-12-02 as plan-only (`D:\code\AGENTS.md` says a plan directory is a document, and `PORTFOLIO.md` section 7 names
 scaffolding ahead of its wave as the failure mode); the owner's request of 2026-12-03 overrides that, as it did for
 `rdpkit`. The crate (`Cargo.toml`, `src/`, `tests/`) now holds the whole reader: GUID, CRC-32C, file type identifier,

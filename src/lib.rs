@@ -1,5 +1,6 @@
 //! Sans-I/O reader for VHDX virtual disk images, built from [MS-VHDX]. The optional `write`
-//! feature, off by default, creates new images (`vhdkit::write`); the reader is read-only.
+//! feature, off by default, creates new images and opens existing ones writably (`vhdkit::write`);
+//! the reader is read-only.
 //!
 //! `vhdkit` owns no file, socket, clock or random source. The caller supplies bytes through
 //! [`ByteSource`]; the crate checks every length, count and offset against the source and a cap
@@ -18,9 +19,13 @@ pub mod guid;
 pub mod header;
 pub mod inspect;
 pub mod log;
+#[cfg(feature = "write")]
+mod logwrite;
 pub mod meta;
 pub mod parent;
 pub mod region;
+#[cfg(feature = "write")]
+mod session;
 pub mod source;
 #[cfg(feature = "write")]
 pub mod write;

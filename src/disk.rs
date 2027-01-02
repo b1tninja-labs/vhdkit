@@ -132,6 +132,16 @@ impl OpenOptions {
         self
     }
 
+    #[cfg(feature = "write")]
+    pub(crate) const fn max_file_len(&self) -> u64 {
+        self.max_file_len
+    }
+
+    #[cfg(feature = "write")]
+    pub(crate) const fn max_chain_depth(&self) -> usize {
+        self.max_chain_depth
+    }
+
     /// Allow at most `depth` files in a parent chain, the child included.
     #[must_use]
     pub const fn with_max_chain_depth(mut self, depth: usize) -> Self {
@@ -420,6 +430,71 @@ impl<S: ByteSource> Image<S> {
     #[cfg(feature = "write")]
     pub(crate) const fn backing(&self) -> &impl ByteSource {
         &self.backing
+    }
+
+    /// The image over its plain source, and the replayed writes it was read through, which the
+    /// caller puts into the file: what was read from the image holds for the file then.
+    #[cfg(feature = "write")]
+    pub(crate) fn into_plain(self) -> (Self, Option<Overlay>) {
+        let (base, overlay) = match self.backing {
+            Backing::Plain(base) => (base, None),
+            Backing::Replayed { base, overlay } => (base, Some(overlay)),
+        };
+        let mut image = Self {
+            backing: Backing::Plain(base),
+            replayed: false,
+            ..self
+        };
+        let len = image.backing.len();
+        image
+            .bat
+            .set_file_len(overlay.as_ref().map_or(len, Overlay::virtual_len));
+        (image, overlay)
+    }
+
+    /// The source itself, for writing. Only an image over its plain source has one.
+    #[cfg(feature = "write")]
+    pub(crate) fn store_mut(&mut self) -> Result<&mut S, Error> {
+        match &mut self.backing {
+            Backing::Plain(s) => Ok(s),
+            Backing::Replayed { .. } => Err(Error::Invalid("image under a replayed log")),
+        }
+    }
+
+    #[cfg(feature = "write")]
+    pub(crate) fn into_store(self) -> S {
+        match self.backing {
+            Backing::Plain(s) | Backing::Replayed { base: s, .. } => s,
+        }
+    }
+
+    /// `(offset, length)` of every region and of the log, sorted by offset.
+    #[cfg(feature = "write")]
+    pub(crate) fn reserved(&self) -> &[(u64, u64)] {
+        &self.reserved
+    }
+
+    #[cfg(feature = "write")]
+    pub(crate) fn add_reserved(&mut self, offset: u64, len: u64) {
+        self.reserved.push((offset, len));
+        self.reserved.sort_unstable();
+    }
+
+    #[cfg(feature = "write")]
+    pub(crate) fn set_header(&mut self, header: Header) {
+        self.header = header;
+    }
+
+    #[cfg(feature = "write")]
+    pub(crate) fn set_file_len(&mut self, len: u64) {
+        self.bat.set_file_len(len);
+    }
+
+    #[cfg(feature = "write")]
+    pub(crate) fn set_locator(&mut self, item: &[u8]) -> Result<(), Error> {
+        self.locator = Some(ParentLocator::parse(item)?);
+        self.meta.parent_locator = Some(item.to_vec());
+        Ok(())
     }
 
     /// The current header the image was opened with.

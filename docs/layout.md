@@ -10,7 +10,8 @@ of a workspace (there is no `[workspace]` table): `vhdkit-cli/` (the command-lin
   `header` (file type identifier and the two headers), `region`, `meta` (metadata table and the known items), `bat`,
   `parent` (the parent locator item and the chain), `log`, `disk` (the virtual-disk reader and its extents). One module
   is not a structure of the format: `inspect`, the bounded inspection of one image. `write`, behind the `write`
-  feature, creates new images (the `ByteStore` trait and the encoders).
+  feature, creates new images (the `ByteStore` trait and the encoders); behind the same feature `session` is a writable
+  open of an existing image (headers, log, replay into the file) and `logwrite` encodes log entries.
 - Integration tests live in `tests/`, mostly one file per module, and use only the public API; the rest are cross-cutting
   (`read`, `diff`, `hostile`, `fuzz`, `model`, `real_images`, `windows_layout`, `windows_hostile`, `lint`). Unit tests sit beside the code
   in `#[cfg(test)]` modules. A row of `ROADMAP.md` that is not built has an `#[ignore]` stub in `tests/` whose reason

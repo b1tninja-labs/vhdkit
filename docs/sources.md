@@ -441,3 +441,18 @@ reported the type and sizes (`Dynamic`; `Differencing` with the base as parent),
 the `\\?\` absolute path alongside a relative one (W1), no `parent_linkage2` (W2) and a new child `DataWriteGuid` (W4)
 as far as opening goes; it does not show which path Windows used. Not tried: fixed images, 4096-byte logical sectors,
 a moved chain, a grandchild. `vhdx.write.windows` stays open for written images and log replay.
+
+## Writer, phase 2, first half: session, log and replay (2027-01-01)
+
+Sections re-read from `ms-vhdx.json` for `vhdx.write.session`, `.log` and `.replay`: 2.1, 2.2.2, 2.2.2.1, 2.3 to 2.3.3,
+2.5 to 2.5.1.2. The field positions the log writer uses are R6, as the reader has them. Everything written has been
+read back by this crate's reader only; **Windows has not opened an image a session wrote, nor replayed its log**.
+
+The choices are in `docs/writer-plan.md`, "Rules the writer follows". Where they meet the text:
+
+- 2.2.2.1 says SHOULD for the second header write; every header change here is written twice.
+- 2.2.2 says LogGuid must be updated to a new non-zero value before existing space in the log region is overwritten.
+  The first entry is written while the field is zero and published after, so a non-zero LogGuid never stands without a
+  valid entry (2.3.3 would make that file corrupt).
+- 2.6.2.6.3 says stale locator paths have to be updated; they are only when the caller gives paths.
+- 2.2.2: DataWriteGuid changes before the first change a virtual disk read could see; a locator path change is not one.

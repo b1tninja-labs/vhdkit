@@ -11,7 +11,8 @@ rewrites a header or a parent path, and replays the log only in memory, on reque
 The off-by-default `write` feature adds `vhdkit::write`, which creates a new image in an empty `ByteStore` (the
 caller's `write_at`, `set_len` and `flush` on top of `ByteSource`): an empty dynamic or fixed image (`create`), a raw
 disk converted to VHDX (`import`) and an empty differencing child of a parent (`create_child`). The caller supplies
-every GUID and the parent paths. It does not write into an existing image. `vhdkit-cli import` and `vhdkit-cli child`
+every GUID and the parent paths. `write::Session` opens an existing image writably (headers, replay of a pending log
+into the file, a child's parent paths); it does not write disk data into one yet. `vhdkit-cli import` and `vhdkit-cli child`
 use it.
 
 What it has been checked against: this crate's own reader, including cuts between flushes; and on 2027-01-01 Windows (build 26300) attached one

@@ -5,6 +5,8 @@ Written 2027-01-01 at the owner's request ("Plan the writer"). The owner gave th
 read from the extracted text on this date.
 Built since: the library part of phases 0 and 1 (`src/write.rs`; choices in `docs/sources.md`, "Writer, phases 0 and 1");
 the `vhdkit-cli` commands `import` and `child` (`vhdkit-cli/README.md`).
+The first half of phase 2 is built too: the writable session, the log writer and the replay into the file
+(`src/session.rs`, `src/logwrite.rs`). Block allocation, sector bitmaps and the `write_at` data path are not.
 
 ## Why
 
@@ -35,32 +37,48 @@ Where the specification leaves a choice, the choice made here is marked "ours".
   overflow is refused.
 - **Headers first.** A writable open updates the headers before anything else, with a new FileWriteGuid (2.2.2,
   2.2.2.1). A new DataWriteGuid is published and flushed before the first change a reader could see (2.2.2).
-- **A store error poisons the session (ours).** No further write and no clean close: recovery is reopening, which
-  replays the log. Dropping a session without closing it is the same case. A retried flush is not trusted.
+- **A store error poisons the session (ours).** No further write, no read and no clean close: memory may no longer
+  match the file, and recovery is reopening, which replays the log. Dropping a session without closing it is the same
+  case. A retried flush is not trusted.
+- **Nothing is written until the open is known to succeed (ours).** The image is read with its log replayed in memory,
+  checked in full, and the GUIDs, the parent chain and any locator change are checked; only then is the first header
+  written. Also refused: a region or log that ends past the file, and a header sequence number within 16 of overflow.
 - **A writable open runs `Image::validate_bat` in full (ours)** and refuses an image that fails, since an overlapping
   or shared block offset would turn an in-place write into damage elsewhere. Allocation starts at the file length,
   rounded up to 1 MB, and never below the end of a region or the log.
 
 ### The log
 
-- **Pending log.** Order, ours: header update keeping LogGuid and LogOffset; replay into the file; extend the file to
-  at least LastFileOffset, rounded to 1 MB; flush; only then leave the old log (2.3.3). This needs `log::Overlay` to
-  expose its writes, which it does not today.
+- **Pending log.** Order, ours: header update keeping LogGuid and LogOffset; extend the file to at least
+  LastFileOffset, rounded to 1 MB; replay into it; flush; only then leave the old log, by a header update with LogGuid
+  zero (2.3.3). Only the last write to each byte is made, so the work is bounded by the file and repeating it after a
+  cut gives the same bytes. A log whose descriptors reach below 192 KiB (the identifier and the headers) or into the
+  log region is refused: applying it would destroy what a second replay needs.
 - **Starting a log without a crash window (ours).** A non-zero LogGuid with no valid entry is corrupt (2.3.3), so a
   LogGuid is never published ahead of its first entry: write an empty entry, flush, then publish LogGuid, LogOffset and
-  LogVersion 0 in the header update. Creation preallocates a 1 MB log with LogGuid zero; it is reused when both headers
-  hold LogGuid zero, and otherwise a fresh region is used, so no live log space is overwritten (2.2.2).
+  LogVersion 0 in the header update. Creation preallocates a 1 MB log with LogGuid zero. A writable open leaves both
+  headers with LogGuid zero (after any replay), so the region is then reused and no live log space is overwritten; an
+  image with no log (LogLength 0) gets a 1 MB one appended. The log starts at the first metadata change, not at open.
+  This writes into the region before the new LogGuid is published, which the letter of 2.2.2 ("update this field ...
+  before overwriting existing space within the log region") does not allow; the field is zero then, so the region
+  holds nothing valid.
+- **Sequence numbers (ours).** A session's first entry is numbered the header's sequence number times 2^32. Header
+  sequence numbers only grow, so entries an earlier session left in the region are always older, even if a caller
+  reuses a LogGuid.
 - **Every change to anything but the header and payload blocks goes through the log** (2.3): BAT and sector bitmap
   sectors, metadata. Write entry, flush, apply, flush.
 - **Placement (ours).** Entry N+1 starts where entry N ends, wrapping, with Tail pointing to itself and sequence N+1.
   Entry N stays intact until N+1 is flushed, so the two must fit the log together: an entry is at most half the log,
-  and a larger change is split into several, each leaving a valid image.
+  and a larger change is split into several, each leaving a valid image. An entry is also at most 4 MB. A 1 MB log
+  takes 126 changed sectors in one entry. The writer does not split a set itself: it refuses it, since only the caller
+  knows which parts leave a valid image.
 - **Data before metadata (ours).** Payload, and a newly allocated sector bitmap block (zeroed), are written and flushed
   before the entry that publishes them. A bitmap change and its BAT change go in one entry.
 - **A range the log has written is changed again only through the log** while that LogGuid is live, since replay may
   apply the old entry again.
 - **File size fields (2.3.1.1).** FlushedFileOffset is the flushed file size and LastFileOffset the size needed, both
-  multiples of 1 MB; the file is kept a multiple of 1 MB.
+  multiples of 1 MB; the file is kept a multiple of 1 MB (a file that is not one is extended and flushed before the
+  first entry).
 - **Closing.** Flush, then zero LogGuid (ours). A log region left behind by a switch is not reclaimed in this version.
 
 ### Blocks
@@ -83,7 +101,11 @@ depends on the block's state (2.4, 2.5.1.1, 2.5.1.2):
 - A child copies every IsVirtualDisk item from its parent (2.6.1.2), keeps the parent's logical sector size (2.6.2.4)
   and records the parent's DataWriteGuid as `parent_linkage` (2.6.2.6.3). A parent with a pending log is refused (ours).
 - **Stale locator paths.** 2.6.2.6.3 says they have to be updated after a chain is opened. A writable open does it,
-  through the log, with paths from the caller; without them they are left, which is a recorded deviation.
+  through the log, with paths from the caller; without them they are left, which is a recorded deviation. The other
+  entries are kept as they are; a locator that outgrows its place moves to free space in the metadata region. It is one
+  log entry, and does not change DataWriteGuid: a reader of the disk sees no difference (2.2.2).
+- **A writable child needs its parents, opened by the caller (ours).** The linkage, the sector size and the chain are
+  checked; a parent with a pending log is refused.
 - **A parent opened writable later breaks its children.** Types protect parents only within one handle; the writer
   cannot know an image has children. Hosts must keep a checkpoint's parent read-only, and the docs say so.
 
@@ -114,6 +136,10 @@ A reader and writer from one hand can share a misreading, so 3 is not optional. 
 a Windows-written file here: allocated partially present blocks with their bitmaps, and a log in use. Fixtures for both
 (a child with scattered writes; a copy of an image taken while attached and being written) would be worth having
 before phase 2.
+
+What the tests of item 2 do: at every cut point (inside a long run of unflushed writes, every sixteenth), all
+combinations of lost, whole and torn writes while they are few, and fixed pseudo-random samples with torn sectors and
+shuffled order. It is a sample, not an exhaustive search.
 
 ## Owner decisions
 

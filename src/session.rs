@@ -1,10 +1,10 @@
-//! A writable session on an existing image: header updates (2.2.2.1), the log (2.3) and the replay
-//! of a pending log into the file (2.3.3), as `docs/writer-plan.md` sets them out. Block
-//! allocation, sector bitmaps and writing disk data are not built.
+//! A writable session on an existing image: header updates (2.2.2.1), the log (2.3), the replay
+//! of a pending log into the file (2.3.3) and disk writes with block allocation and sector bitmaps
+//! (2.4, 2.5.1), as `docs/writer-plan.md` sets them out.
 //!
 //! # For the block writer
 //!
-//! It goes through these, and nothing else writes the store:
+//! [`Session::write_at`] goes through these, and nothing else writes the store:
 //!
 //! * [`Session::extend`] appends space at the next 1 MB boundary.
 //! * [`Session::write_raw`] writes bytes no log entry covers: payload blocks and new sector bitmap
@@ -15,13 +15,18 @@
 //!   `write_raw` a reader could see. A commit with [`Visibility::Visible`] calls it itself.
 //! * [`Session::operation`] wraps a public method made of several of these, so that a failure or a
 //!   panic part way leaves the session poisoned. Each of the above does it for itself too.
+//!
+//! BAT and bitmap changes are not committed at once. They collect as whole sectors that reads see
+//! over the file, and [`Session::publish`] commits them in one entry: on a flush, on close, and
+//! when the next block's changes would not fit the entry. One block's changes are added together,
+//! so every commit leaves a valid image, and the commit flushes the payload first.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::disk::{Extent, Image, OpenOptions};
+use crate::bat::PayloadState;
+use crate::disk::{Extent, Image, OpenOptions, Pending};
 use crate::header::{HEADER_1_OFFSET, HEADER_2_OFFSET, Header, HeaderSlot};
 use crate::log::{Overlay, SECTOR_SIZE};
 use crate::logwrite::{self, Change, EntryFields};
@@ -36,6 +41,12 @@ const HEADERS_END: u64 = HEADER_2_OFFSET + 64 * KIB;
 
 /// The log made for an image that has none: 1 MB, the smallest 2.2.2 allows.
 const NEW_LOG_LENGTH: u64 = MIB;
+
+/// `PAYLOAD_BLOCK_FULLY_PRESENT` and `SB_BLOCK_PRESENT` (2.5.1.1, 2.5.1.2).
+const PRESENT: u64 = 6;
+
+/// `PAYLOAD_BLOCK_PARTIALLY_PRESENT` (2.5.1.1).
+const PARTIALLY_PRESENT: u64 = 7;
 
 /// Zero ranges are written in pieces of this many bytes.
 const ZERO_PIECE: usize = 64 * 1024;
@@ -119,8 +130,15 @@ struct Ring {
 /// the parents of a differencing image, which are only read.
 ///
 /// Opening publishes the new `FileWriteGuid` in both headers before anything else, and applies a
-/// pending log to the file. **Nothing here writes disk data yet**; the only change to metadata is
-/// the parent locator paths of a child ([`open_child`](Self::open_child)).
+/// pending log to the file. [`write_at`](Self::write_at), [`read_at`](Self::read_at),
+/// [`flush`](Self::flush) and [`virtual_size`](Self::virtual_size) are what a disk backend needs.
+///
+/// **Writes are durable only after [`flush`](Self::flush) or [`close`](Self::close).** Until then a
+/// crash, or dropping the session, may lose any of them; each logical sector then holds its old or
+/// a new value.
+///
+/// Blocks are only appended: nothing is trimmed, reused or compacted, and a block allocated but not
+/// published before a crash stays as unused space.
 ///
 /// An error from the store poisons the session: every later call fails, [`close`](Self::close)
 /// included, and recovery is opening the image again, which replays the log. Dropping a session
@@ -346,13 +364,193 @@ impl<T: ByteStore, P: ByteSource> Session<T, P> {
         Ok(())
     }
 
+    /// Write `data` to the virtual disk at `offset`. Both the offset and the length are multiples of
+    /// the [logical sector size](Self::logical_sector_size).
+    ///
+    /// A block that holds data already is written in place, with no flush and no log entry. Another
+    /// block is appended to the file (2.5.1.1); in a child a write that does not fill it makes it
+    /// partially present, its sector bitmap saying which sectors are this file's (2.4). The first
+    /// write of a session publishes the new `DataWriteGuid` before anything else.
+    ///
+    /// The bytes are visible to [`read_at`](Self::read_at) on return and durable only after
+    /// [`flush`](Self::flush) or [`close`](Self::close).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a range that is not aligned or passes the end of the virtual disk, and
+    /// on a poisoned session; these write nothing and leave the session as it was. The store's
+    /// errors, and [`Error::Limit`] when the file would pass the
+    /// [size cap](crate::disk::OpenOptions::with_max_file_len), poison the session; part of the
+    /// data may then have been written.
+    pub fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), Error> {
+        if self.is_poisoned() {
+            return Err(POISONED);
+        }
+        let sector = u64::from(self.logical_sector_size());
+        let len = data.len() as u64;
+        if offset % sector != 0 || len % sector != 0 {
+            return Err(Error::Invalid(
+                "write not aligned to the logical sector size",
+            ));
+        }
+        if offset
+            .checked_add(len)
+            .is_none_or(|end| end > self.virtual_size())
+        {
+            return Err(Error::Invalid("write past the end of the virtual disk"));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.operation(|s| {
+            s.mark_visible_change()?;
+            let block_size = u64::from(s.block_size());
+            let mut pos = offset;
+            let mut rest = data;
+            while !rest.is_empty() {
+                let within = pos % block_size;
+                let n = usize::try_from(block_size - within)
+                    .map_or(rest.len(), |room| room.min(rest.len()));
+                let (piece, tail) = rest.split_at(n);
+                s.write_block(pos / block_size, within, piece)?;
+                pos += n as u64;
+                rest = tail;
+            }
+            Ok(())
+        })
+    }
+
+    /// The part of a write that falls in one block, starting `within` bytes into it.
+    fn write_block(&mut self, block: u64, within: u64, data: &[u8]) -> Result<(), Error> {
+        let bat = *self.image.bat();
+        let geometry = *bat.geometry();
+        let entry = bat.payload_entry(self.image.backing(), block)?;
+        let block_size = u64::from(geometry.block_size());
+        let sector = u64::from(geometry.logical_sector_size());
+        // The block's bits in the sector bitmap of its chunk. A block is at least 256 sectors and a
+        // power of two of them, so its bits are whole bytes.
+        let chunk = block / geometry.chunk_ratio();
+        let bits = block_size / sector;
+        let first_bit = (block % geometry.chunk_ratio()) * bits;
+        let written = within / sector..(within + data.len() as u64) / sector;
+
+        match (entry.state, entry.file_offset) {
+            (PayloadState::FullyPresent, Some(at)) => self.write_raw(at + within, data),
+            (PayloadState::PartiallyPresent, Some(at)) => {
+                // Invisible until its bit is set, which is published after it is flushed.
+                self.write_raw(at + within, data)?;
+                let bitmap = bat
+                    .bitmap_entry(self.image.backing(), chunk)?
+                    .file_offset
+                    .ok_or(Error::Corrupt(
+                        "partially present block without a sector bitmap block",
+                    ))?;
+                let from = written.start / 8;
+                let len = usize::try_from(written.end.div_ceil(8) - from)
+                    .map_err(|_| Error::Limit("sector bitmap"))?;
+                let bytes_at = bitmap + first_bit / 8 + from;
+                let mut old = alloc::vec![0u8; len];
+                self.image.backing().read_at(bytes_at, &mut old)?;
+                let mut new = old.clone();
+                set_bits(&mut new, written.start - from * 8..written.end - from * 8);
+                if new == old {
+                    return Ok(());
+                }
+                let mut changed = Pending::new();
+                patch(&mut changed, self.image.backing(), bytes_at, &new)?;
+                self.stage(changed)
+            }
+            (state, _) => {
+                // The new block reads as zeros around the data.
+                let at = self.extend(block_size)?;
+                self.write_raw(at + within, data)?;
+                let start = block * block_size;
+                let fills = within == 0
+                    && data.len() as u64 == block_size.min(geometry.virtual_disk_size() - start);
+                // Only a block that defers to the parent keeps deferring where it is not written.
+                let partial =
+                    state == PayloadState::NotPresent && self.image.has_parent() && !fills;
+                let mut changed = Pending::new();
+                if partial {
+                    let bitmap = if let Some(offset) =
+                        bat.bitmap_entry(self.image.backing(), chunk)?.file_offset
+                    {
+                        offset
+                    } else {
+                        let offset = self.extend(MIB)?;
+                        let index = geometry
+                            .bitmap_entry_index(chunk)
+                            .ok_or(Error::Invalid("sector bitmap block index"))?;
+                        let value = PRESENT | ((offset / MIB) << 20);
+                        let at = bat.entry_at(index);
+                        patch(&mut changed, self.image.backing(), at, &value.to_le_bytes())?;
+                        offset
+                    };
+                    // The whole range: a bit left from before must not claim an unwritten sector.
+                    let len =
+                        usize::try_from(bits / 8).map_err(|_| Error::Limit("sector bitmap"))?;
+                    let mut range = alloc::vec![0u8; len];
+                    set_bits(&mut range, written);
+                    let to = bitmap + first_bit / 8;
+                    patch(&mut changed, self.image.backing(), to, &range)?;
+                }
+                let index = geometry
+                    .payload_entry_index(block)
+                    .ok_or(Error::Invalid("payload block index"))?;
+                let state = if partial { PARTIALLY_PRESENT } else { PRESENT };
+                let value = state | ((at / MIB) << 20);
+                let to = bat.entry_at(index);
+                patch(&mut changed, self.image.backing(), to, &value.to_le_bytes())?;
+                self.stage(changed)
+            }
+        }
+    }
+
+    /// Add one block's metadata changes to those not yet published, publishing these first when
+    /// both would not fit one log entry.
+    fn stage(&mut self, changed: Pending) -> Result<(), Error> {
+        let most = self.max_changes_per_commit();
+        let pending = self.image.pending_mut().ok_or(POISONED)?;
+        let added = changed.keys().filter(|&k| !pending.contains_key(k)).count();
+        // `changed` was built over the pending sectors, so it stays right once they are in the file.
+        if (pending.len() + added) as u64 > most {
+            self.publish()?;
+        }
+        self.image.pending_mut().ok_or(POISONED)?.extend(changed);
+        Ok(())
+    }
+
+    /// Commit the metadata changes collected so far.
+    fn publish(&mut self) -> Result<(), Error> {
+        let pending = self
+            .image
+            .pending_mut()
+            .map(core::mem::take)
+            .unwrap_or_default();
+        let changes: Vec<Change<'_>> = pending
+            .iter()
+            .map(|(&offset, bytes)| Change::Sector { offset, bytes })
+            .collect();
+        self.commit(&changes, Visibility::Visible)
+    }
+
+    /// Publish what is pending, if anything, and leave every write so far stable.
+    fn settle(&mut self) -> Result<(), Error> {
+        if self.image.has_pending() {
+            // The commit ends with a flush.
+            self.publish()
+        } else {
+            self.flush_store()
+        }
+    }
+
     /// Make every write so far stable.
     ///
     /// # Errors
     ///
     /// The store's error, which poisons the session.
     pub fn flush(&mut self) -> Result<(), Error> {
-        self.operation(Self::flush_store)
+        self.operation(Self::settle)
     }
 
     /// Flush, then mark the log empty in both headers, and give the store back.
@@ -363,7 +561,7 @@ impl<T: ByteStore, P: ByteSource> Session<T, P> {
     /// dropped: open the image again.
     pub fn close(mut self) -> Result<T, Error> {
         self.operation(|s| {
-            s.flush_store()?;
+            s.settle()?;
             if s.log.is_some() {
                 s.update_headers(|h| h.log_guid = Guid::ZERO)?;
             }
@@ -372,8 +570,9 @@ impl<T: ByteStore, P: ByteSource> Session<T, P> {
         Ok(self.image.into_store())
     }
 
-    /// Give the store back without closing: nothing is written or flushed. A log in use stays in
-    /// use, and the next open replays it.
+    /// Give the store back without closing: nothing is written or flushed, and writes since the
+    /// last [`flush`](Self::flush) may be lost. A log in use stays in use, and the next open replays
+    /// it.
     #[must_use]
     pub fn into_store(self) -> T {
         self.image.into_store()
@@ -408,7 +607,6 @@ impl<T: ByteStore, P: ByteSource> Session<T, P> {
     /// Append `len` bytes, rounded up to 1 MB, at the first 1 MB boundary that is past the end of
     /// the file and of every region and the log. Returns their offset; they read as zeros, and
     /// are not stable before a flush.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the block writer is not built"))]
     pub(crate) fn extend(&mut self, len: u64) -> Result<u64, Error> {
         if self.poisoned {
             return Err(POISONED);
@@ -442,7 +640,6 @@ impl<T: ByteStore, P: ByteSource> Session<T, P> {
 
     /// Write bytes that no log entry covers: a payload or sector bitmap block, inside the file and
     /// clear of every region and the log. Not for a range a commit has changed.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the block writer is not built"))]
     pub(crate) fn write_raw(&mut self, offset: u64, buf: &[u8]) -> Result<(), Error> {
         if self.poisoned {
             return Err(POISONED);
@@ -475,7 +672,6 @@ impl<T: ByteStore, P: ByteSource> Session<T, P> {
 
     /// The most [`Change`]s one [`commit`](Self::commit) takes, whatever their kind: 126 for a
     /// 1 MB log.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the block writer is not built"))]
     pub(crate) fn max_changes_per_commit(&self) -> u64 {
         let sectors = logwrite::max_entry_sectors(self.log_length());
         let mut n = sectors.saturating_sub(1);
@@ -817,7 +1013,7 @@ fn check_replay(overlay: &Overlay, header: &Header) -> Result<(), Error> {
 /// New parent locator paths as the sectors of the metadata region they change.
 struct LocatorUpdate {
     item: Vec<u8>,
-    sectors: BTreeMap<u64, Box<[u8; SECTOR_SIZE]>>,
+    sectors: Pending,
 }
 
 impl LocatorUpdate {
@@ -895,21 +1091,21 @@ impl LocatorUpdate {
         };
         let new_offset = u32::try_from(offset).map_err(|_| Error::Limit("metadata"))?;
 
-        let mut update = Self {
-            item,
-            sectors: BTreeMap::new(),
-        };
+        let mut sectors = Pending::new();
         let at = meta::TABLE_HEADER_SIZE + index * meta::TABLE_ENTRY_SIZE;
         let mut fields = [0u8; 8];
         fields[..4].copy_from_slice(&new_offset.to_le_bytes());
         fields[4..].copy_from_slice(&length.to_le_bytes());
-        update.put(source, region.offset + at as u64 + 16, &fields)?;
-        let item = core::mem::take(&mut update.item);
-        update.put(source, region.offset + offset, &item)?;
-        update.item = item;
+        patch(
+            &mut sectors,
+            source,
+            region.offset + at as u64 + 16,
+            &fields,
+        )?;
+        patch(&mut sectors, source, region.offset + offset, &item)?;
 
         // One entry, checked here so that nothing is written for a set that cannot be.
-        let n = update.sectors.len() as u64;
+        let n = sectors.len() as u64;
         let log_length = if h.log_length == 0 {
             NEW_LOG_LENGTH
         } else {
@@ -918,32 +1114,41 @@ impl LocatorUpdate {
         if logwrite::entry_sectors(n, n) > logwrite::max_entry_sectors(log_length) {
             return Err(Error::Limit("log entry over half the log"));
         }
-        Ok(Some(update))
+        Ok(Some(Self { item, sectors }))
     }
+}
 
-    /// Lay `bytes` at `offset` over the sectors, reading each from `source` when first touched.
-    fn put<S: ByteSource + ?Sized>(
-        &mut self,
-        source: &S,
-        mut offset: u64,
-        mut bytes: &[u8],
-    ) -> Result<(), Error> {
-        while !bytes.is_empty() {
-            let start = offset - offset % SECTOR;
-            let within = usize::try_from(offset - start).map_err(|_| Error::Truncated)?;
-            let n = (SECTOR_SIZE - within).min(bytes.len());
-            if let alloc::collections::btree_map::Entry::Vacant(e) = self.sectors.entry(start) {
-                let mut sector = Box::new([0u8; SECTOR_SIZE]);
-                source.read_at(start, sector.as_mut_slice())?;
-                e.insert(sector);
-            }
-            if let Some(sector) = self.sectors.get_mut(&start) {
-                sector[within..within + n].copy_from_slice(&bytes[..n]);
-            }
-            offset += n as u64;
-            bytes = &bytes[n..];
+/// Lay `bytes` at `offset` over `sectors`, reading each from `source` when first touched.
+fn patch<S: ByteSource + ?Sized>(
+    sectors: &mut Pending,
+    source: &S,
+    mut offset: u64,
+    mut bytes: &[u8],
+) -> Result<(), Error> {
+    while !bytes.is_empty() {
+        let start = offset - offset % SECTOR;
+        let within = usize::try_from(offset - start).map_err(|_| Error::Truncated)?;
+        let n = (SECTOR_SIZE - within).min(bytes.len());
+        if let alloc::collections::btree_map::Entry::Vacant(e) = sectors.entry(start) {
+            let mut sector = Box::new([0u8; SECTOR_SIZE]);
+            source.read_at(start, sector.as_mut_slice())?;
+            e.insert(sector);
         }
-        Ok(())
+        if let Some(sector) = sectors.get_mut(&start) {
+            sector[within..within + n].copy_from_slice(&bytes[..n]);
+        }
+        offset += n as u64;
+        bytes = &bytes[n..];
+    }
+    Ok(())
+}
+
+/// Set the bits of `range`, which lies inside `bytes`: bit 0 of byte 0 is the first (2.4).
+fn set_bits(bytes: &mut [u8], range: core::ops::Range<u64>) {
+    for bit in range {
+        if let Some(byte) = usize::try_from(bit / 8).ok().and_then(|i| bytes.get_mut(i)) {
+            *byte |= 1 << (bit % 8);
+        }
     }
 }
 

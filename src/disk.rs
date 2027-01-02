@@ -23,6 +23,8 @@
 use core::fmt;
 
 use alloc::boxed::Box;
+#[cfg(feature = "write")]
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::bat::{Bat, EntryWindow, Geometry, PayloadState, SECTOR_BITMAP_BLOCK_SIZE};
@@ -222,10 +224,23 @@ pub(crate) fn read_structure<S: ByteSource + ?Sized>(
     })
 }
 
+/// Metadata sectors a writable session has changed and not yet published through its log, by file
+/// offset. Reads see them over the file.
+#[cfg(feature = "write")]
+pub(crate) type Pending = BTreeMap<u64, Box<[u8; log::SECTOR_SIZE]>>;
+
 /// The bytes of the file, with the replayed log over them when it was replayed.
 enum Backing<S> {
     Plain(S),
-    Replayed { base: S, overlay: Overlay },
+    Replayed {
+        base: S,
+        overlay: Overlay,
+    },
+    #[cfg(feature = "write")]
+    Writing {
+        base: S,
+        pending: Pending,
+    },
 }
 
 impl<S: ByteSource> ByteSource for Backing<S> {
@@ -233,6 +248,8 @@ impl<S: ByteSource> ByteSource for Backing<S> {
         match self {
             Self::Plain(s) => s.len(),
             Self::Replayed { base, overlay } => overlay.over(base).len(),
+            #[cfg(feature = "write")]
+            Self::Writing { base, .. } => base.len(),
         }
     }
 
@@ -240,6 +257,27 @@ impl<S: ByteSource> ByteSource for Backing<S> {
         match self {
             Self::Plain(s) => s.read_at(offset, buf),
             Self::Replayed { base, overlay } => overlay.over(base).read_at(offset, buf),
+            #[cfg(feature = "write")]
+            Self::Writing { base, pending } => {
+                base.read_at(offset, buf)?;
+                // The read succeeded, so the end is inside the file and cannot wrap.
+                let end = offset + buf.len() as u64;
+                let from = offset.saturating_sub(log::SECTOR_SIZE as u64 - 1);
+                for (&at, sector) in pending.range(from..end) {
+                    let (start, stop) = (at.max(offset), (at + log::SECTOR_SIZE as u64).min(end));
+                    // Every difference is within a sector or within `buf`.
+                    let narrow = |n: u64| usize::try_from(n).map_err(|_| Error::Truncated);
+                    if start < stop {
+                        let (to, from, n) = (
+                            narrow(start - offset)?,
+                            narrow(start - at)?,
+                            narrow(stop - start)?,
+                        );
+                        buf[to..to + n].copy_from_slice(&sector[from..from + n]);
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -422,6 +460,8 @@ impl<S: ByteSource> Image<S> {
     fn overlay_charged(&self) -> u64 {
         match &self.backing {
             Backing::Plain(_) => 0,
+            #[cfg(feature = "write")]
+            Backing::Writing { .. } => 0,
             Backing::Replayed { overlay, .. } => overlay.charged(),
         }
     }
@@ -437,11 +477,14 @@ impl<S: ByteSource> Image<S> {
     #[cfg(feature = "write")]
     pub(crate) fn into_plain(self) -> (Self, Option<Overlay>) {
         let (base, overlay) = match self.backing {
-            Backing::Plain(base) => (base, None),
+            Backing::Plain(base) | Backing::Writing { base, .. } => (base, None),
             Backing::Replayed { base, overlay } => (base, Some(overlay)),
         };
         let mut image = Self {
-            backing: Backing::Plain(base),
+            backing: Backing::Writing {
+                base,
+                pending: Pending::new(),
+            },
             replayed: false,
             ..self
         };
@@ -456,7 +499,7 @@ impl<S: ByteSource> Image<S> {
     #[cfg(feature = "write")]
     pub(crate) fn store_mut(&mut self) -> Result<&mut S, Error> {
         match &mut self.backing {
-            Backing::Plain(s) => Ok(s),
+            Backing::Plain(s) | Backing::Writing { base: s, .. } => Ok(s),
             Backing::Replayed { .. } => Err(Error::Invalid("image under a replayed log")),
         }
     }
@@ -464,8 +507,29 @@ impl<S: ByteSource> Image<S> {
     #[cfg(feature = "write")]
     pub(crate) fn into_store(self) -> S {
         match self.backing {
-            Backing::Plain(s) | Backing::Replayed { base: s, .. } => s,
+            Backing::Plain(s)
+            | Backing::Replayed { base: s, .. }
+            | Backing::Writing { base: s, .. } => s,
         }
+    }
+
+    /// The unpublished metadata of a writable session; `None` before [`into_plain`](Self::into_plain).
+    #[cfg(feature = "write")]
+    pub(crate) fn pending_mut(&mut self) -> Option<&mut Pending> {
+        match &mut self.backing {
+            Backing::Writing { pending, .. } => Some(pending),
+            Backing::Plain(_) | Backing::Replayed { .. } => None,
+        }
+    }
+
+    #[cfg(feature = "write")]
+    pub(crate) fn has_pending(&self) -> bool {
+        matches!(&self.backing, Backing::Writing { pending, .. } if !pending.is_empty())
+    }
+
+    #[cfg(feature = "write")]
+    pub(crate) const fn bat(&self) -> &Bat {
+        &self.bat
     }
 
     /// `(offset, length)` of every region and of the log, sorted by offset.

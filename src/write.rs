@@ -7,8 +7,9 @@
 //! nothing else.
 //!
 //! An existing image is opened writably with [`Session`]: it updates the headers, applies a pending
-//! log to the file and can replace a child's parent locator paths. **It does not write disk data
-//! yet**, and Windows has not opened anything it wrote.
+//! log to the file, can replace a child's parent locator paths and writes disk data
+//! ([`Session::write_at`]), durable after [`Session::flush`] or [`Session::close`]. Windows has not
+//! opened any image a session wrote.
 //!
 //! # What the caller supplies
 //!

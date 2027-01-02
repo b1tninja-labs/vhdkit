@@ -429,6 +429,34 @@ fn a_failed_store_operation_poisons_the_session() {
 }
 
 #[test]
+fn the_steps_of_one_operation_nest_and_a_dropped_failure_still_poisons() {
+    let disk = base();
+    let mut session = open(&disk, 10);
+    let set = fill(2, 3);
+    session
+        .operation(|s| {
+            let at = s.extend(1)?;
+            s.mark_visible_change()?;
+            s.write_raw(at, &[1])?;
+            s.commit(&changes(&set), Visibility::Visible)?;
+            s.commit(&changes(&fill(2, 4)), Visibility::Visible)
+        })
+        .unwrap();
+    assert!(!session.is_poisoned());
+
+    let fail = disk_of(&mut session).ops.len();
+    session.image.store_mut().unwrap().fail_at = Some(fail);
+    let done = session.operation(|s| {
+        assert_eq!(s.extend(1), Err(Error::Source));
+        assert_eq!(s.commit(&changes(&set), Visibility::Visible), Err(POISONED));
+        Ok(())
+    });
+    assert_eq!(done, Ok(()));
+    assert!(session.is_poisoned());
+    assert_eq!(session.flush(), Err(POISONED));
+}
+
+#[test]
 fn a_refused_commit_leaves_the_session_as_it_was() {
     let disk = base();
     let mut session = open(&disk, 10);

@@ -13,8 +13,8 @@
 //!   first, so data written before it is stable before the entry that publishes it.
 //! * [`Session::mark_visible_change`] publishes the new `DataWriteGuid`; call it before the first
 //!   `write_raw` a reader could see. A commit with [`Visibility::Visible`] calls it itself.
-//! * [`Session::guarded`] wraps an operation made of several of these, so that a failure part way
-//!   poisons the session.
+//! * [`Session::operation`] wraps a public method made of several of these, so that a failure or a
+//!   panic part way leaves the session poisoned. Each of the above does it for itself too.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -136,6 +136,8 @@ pub struct Session<T: ByteStore, P: ByteSource = T> {
     /// Something was written since the last flush.
     dirty: bool,
     poisoned: bool,
+    /// How many [`guarded`](Self::guarded) calls are running; left above zero by a panic.
+    running: u32,
     max_file_len: u64,
 }
 
@@ -143,7 +145,7 @@ impl<T: ByteStore, P: ByteSource> fmt::Debug for Session<T, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
             .field("image", &self.image)
-            .field("poisoned", &self.poisoned)
+            .field("poisoned", &self.is_poisoned())
             .finish_non_exhaustive()
     }
 }
@@ -244,6 +246,7 @@ impl<T: ByteStore, P: ByteSource> Session<T, P> {
             log: None,
             dirty: false,
             poisoned: false,
+            running: 0,
             max_file_len: options.open.max_file_len(),
         };
         // Headers first (2.2.2.1), with the log left where it is.
@@ -299,7 +302,7 @@ impl<T: ByteStore, P: ByteSource> Session<T, P> {
     /// Whether an earlier failure has ended the session.
     #[must_use]
     pub const fn is_poisoned(&self) -> bool {
-        self.poisoned
+        self.poisoned || self.running != 0
     }
 
     /// Fill `buf` with the bytes of the virtual disk at `offset`.
@@ -308,7 +311,7 @@ impl<T: ByteStore, P: ByteSource> Session<T, P> {
     ///
     /// As [`Image::read_at`]; [`Error::Invalid`] on a poisoned session.
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
-        if self.poisoned {
+        if self.is_poisoned() {
             return Err(POISONED);
         }
         let plan = self.image.plan_read(offset, buf.len() as u64)?;
@@ -349,7 +352,7 @@ impl<T: ByteStore, P: ByteSource> Session<T, P> {
     ///
     /// The store's error, which poisons the session.
     pub fn flush(&mut self) -> Result<(), Error> {
-        self.guarded(Self::flush_store)
+        self.operation(Self::flush_store)
     }
 
     /// Flush, then mark the log empty in both headers, and give the store back.
@@ -359,7 +362,7 @@ impl<T: ByteStore, P: ByteSource> Session<T, P> {
     /// [`Error::Invalid`] on a poisoned session; the store's errors. Either way the store is
     /// dropped: open the image again.
     pub fn close(mut self) -> Result<T, Error> {
-        self.guarded(|s| {
+        self.operation(|s| {
             s.flush_store()?;
             if s.log.is_some() {
                 s.update_headers(|h| h.log_guid = Guid::ZERO)?;
@@ -376,17 +379,29 @@ impl<T: ByteStore, P: ByteSource> Session<T, P> {
         self.image.into_store()
     }
 
-    /// Run `f` so that a failure, or a panic, leaves the session poisoned.
-    pub(crate) fn guarded<R>(
+    /// What every public method that writes goes through: refused on a poisoned session, and `f`
+    /// runs [`guarded`](Self::guarded).
+    pub(crate) fn operation<R>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<R, Error>,
     ) -> Result<R, Error> {
+        if self.is_poisoned() {
+            return Err(POISONED);
+        }
+        self.guarded(f)
+    }
+
+    /// Run `f` so that a failure, or a panic, leaves the session poisoned. Calls nest: the steps
+    /// of an operation guard themselves.
+    fn guarded<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, Error>) -> Result<R, Error> {
         if self.poisoned {
             return Err(POISONED);
         }
-        self.poisoned = true;
+        self.running += 1;
         let result = f(self);
-        self.poisoned = result.is_err();
+        self.running -= 1;
+        // Sticky: a caller that drops an inner error does not clear it.
+        self.poisoned |= result.is_err();
         result
     }
 

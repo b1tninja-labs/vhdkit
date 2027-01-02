@@ -1,21 +1,1109 @@
-//! The writer (`vhdx.write.*`, ROADMAP.md D10, `docs/writer-plan.md`). Nothing is built yet; these stubs name the
-//! obligations and are filled in, never deleted.
+//! The writer (`vhdx.write.*`, ROADMAP.md D10, `docs/writer-plan.md`). Rows of later phases are
+//! `#[ignore]` stubs that name the obligation; they are filled in, never deleted.
+//!
+//! Everything created is read back by this crate's reader and compared with a model. Reader and
+//! writer come from one hand, so they can share a misreading: Windows has not opened these images.
+//!
+//! The store here ([`Disk`]) is sparse and records what is done to it. Without the `write` feature
+//! this file is empty: run `cargo test --features write`.
+#![cfg(feature = "write")]
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::too_many_lines,
+    clippy::unreadable_literal
+)]
+
+mod common;
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+
+use common::{ImageBuilder, MB, PathOpener, WIN_SEQ, braced, guid, windows_log};
+use vhdkit::bat::PayloadState;
+use vhdkit::crc32c::checksum;
+use vhdkit::disk::{Extent, Image, OpenOptions, ParentOpener};
+use vhdkit::header::Header;
+use vhdkit::inspect::{DiskType, Limits, inspect};
+use vhdkit::meta::{Metadata, MetadataTable, TABLE_LEN};
+use vhdkit::parent::Candidate;
+use vhdkit::region;
+use vhdkit::write::{
+    ChildIdentity, ChildOptions, CreateOptions, DEFAULT_CHILD_BLOCK_SIZE, IMPORT_CHUNK,
+    NewIdentity, ParentPaths, create, create_child, import,
+};
+use vhdkit::{ByteSource, ByteStore, Error, Guid};
+
+const PAGE: u64 = 4096;
+
+#[derive(Clone)]
+enum Op {
+    Write(u64, Vec<u8>),
+    SetLen(u64),
+    Flush,
+}
+
+/// A sparse in-memory store that records every operation and can fail one of them.
+#[derive(Clone, Default)]
+struct Disk {
+    len: u64,
+    pages: BTreeMap<u64, Box<[u8; PAGE as usize]>>,
+    ops: Vec<Op>,
+    /// Fail the operation with this index (and record nothing for it).
+    fail_at: Option<usize>,
+}
+
+impl Disk {
+    fn resize(&mut self, len: u64) {
+        if len < self.len {
+            self.pages.retain(|&p, _| p * PAGE < len);
+            if len % PAGE != 0 {
+                if let Some(page) = self.pages.get_mut(&(len / PAGE)) {
+                    page[(len % PAGE) as usize..].fill(0);
+                }
+            }
+        }
+        self.len = len;
+    }
+
+    /// Store bytes, growing the file when they end past it (what a lost `set_len` leaves a real
+    /// file to do).
+    fn put(&mut self, offset: u64, buf: &[u8]) {
+        let mut done = 0;
+        while done < buf.len() {
+            let at = offset + done as u64;
+            let within = (at % PAGE) as usize;
+            let n = (PAGE as usize - within).min(buf.len() - done);
+            let page = self
+                .pages
+                .entry(at / PAGE)
+                .or_insert_with(|| Box::new([0; PAGE as usize]));
+            page[within..within + n].copy_from_slice(&buf[done..done + n]);
+            done += n;
+        }
+        self.len = self.len.max(offset + buf.len() as u64);
+    }
+
+    fn bytes(&self, offset: u64, len: usize) -> Vec<u8> {
+        let mut out = vec![0; len];
+        self.read_at(offset, &mut out).unwrap();
+        out
+    }
+
+    fn check_fail(&self) -> Result<(), Error> {
+        if self.fail_at == Some(self.ops.len()) {
+            Err(Error::Source)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl ByteSource for Disk {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.len)
+        {
+            return Err(Error::Truncated);
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            let at = offset + done as u64;
+            let within = (at % PAGE) as usize;
+            let n = (PAGE as usize - within).min(buf.len() - done);
+            match self.pages.get(&(at / PAGE)) {
+                Some(page) => buf[done..done + n].copy_from_slice(&page[within..within + n]),
+                None => buf[done..done + n].fill(0),
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+impl ByteStore for Disk {
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), Error> {
+        self.check_fail()?;
+        // The trait's contract: the writer sets the length first and never writes past it.
+        assert!(offset + buf.len() as u64 <= self.len, "write past the end");
+        self.put(offset, buf);
+        self.ops.push(Op::Write(offset, buf.to_vec()));
+        Ok(())
+    }
+
+    fn set_len(&mut self, len: u64) -> Result<(), Error> {
+        self.check_fail()?;
+        self.resize(len);
+        self.ops.push(Op::SetLen(len));
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        self.check_fail()?;
+        self.ops.push(Op::Flush);
+        Ok(())
+    }
+}
+
+/// A raw source of `len` bytes, zero except for the given pieces; it notes the longest read.
+struct Raw {
+    len: u64,
+    pieces: Vec<(u64, Vec<u8>)>,
+    longest: Cell<usize>,
+    fail_from: u64,
+}
+
+impl Raw {
+    fn new(len: u64, pieces: &[(u64, &[u8])]) -> Self {
+        Self {
+            len,
+            pieces: pieces.iter().map(|&(at, b)| (at, b.to_vec())).collect(),
+            longest: Cell::new(0),
+            fail_from: u64::MAX,
+        }
+    }
+
+    fn model(&self) -> Vec<u8> {
+        let mut out = vec![0; self.len as usize];
+        for (at, bytes) in &self.pieces {
+            out[*at as usize..*at as usize + bytes.len()].copy_from_slice(bytes);
+        }
+        out
+    }
+}
+
+impl ByteSource for Raw {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        let end = offset + buf.len() as u64;
+        if end > self.len {
+            return Err(Error::Truncated);
+        }
+        if end > self.fail_from {
+            return Err(Error::Source);
+        }
+        self.longest.set(self.longest.get().max(buf.len()));
+        buf.fill(0);
+        for (at, bytes) in &self.pieces {
+            let from = (*at).max(offset);
+            let to = (at + bytes.len() as u64).min(end);
+            if from < to {
+                buf[(from - offset) as usize..(to - offset) as usize]
+                    .copy_from_slice(&bytes[(from - at) as usize..(to - at) as usize]);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Hands out one parent whatever the candidates are.
+struct Only<'a>(&'a Disk);
+
+impl<'a> ParentOpener<&'a Disk> for Only<'a> {
+    fn open_parent(&mut self, _: &[Candidate<'_>]) -> Result<Option<&'a Disk>, Error> {
+        Ok(Some(self.0))
+    }
+}
+
+fn ids() -> NewIdentity {
+    NewIdentity {
+        file_write_guid: guid(0x11),
+        data_write_guid: guid(0x12),
+        virtual_disk_id: guid(0x13),
+    }
+}
+
+fn child_ids() -> ChildIdentity {
+    ChildIdentity {
+        file_write_guid: guid(0x21),
+        data_write_guid: guid(0x22),
+    }
+}
+
+fn paths() -> ParentPaths<'static> {
+    ParentPaths {
+        relative: Some(r".\base.vhdx"),
+        volume: Some(r"\\?\Volume{26A21BDA-A627-11D7-9931-806E6F6E6963}\vm\base.vhdx"),
+        absolute_win32: Some(r"\\?\d:\vm\base.vhdx"),
+    }
+}
+
+fn small() -> CreateOptions {
+    CreateOptions::new().with_block_size(MB as u32)
+}
+
+fn open(disk: &Disk) -> Image<&Disk> {
+    Image::open(disk, &OpenOptions::new()).unwrap()
+}
+
+fn content<S: ByteSource>(image: &Image<S>) -> Vec<u8> {
+    let mut out = vec![0xEE; image.virtual_size() as usize];
+    image.read_at(0, &mut out).unwrap();
+    out
+}
+
+fn validate<S: ByteSource>(image: &Image<S>) {
+    image.validate_bat(1 << 20, 1 << 20).unwrap();
+}
+
+/// A raw disk with data at the places that matter for 1 MiB blocks: nothing in blocks 0 and 2, the
+/// last byte of block 1, the first of block 3 and a partial last block.
+fn sample_raw() -> Raw {
+    Raw::new(
+        4 * MB + 1536,
+        &[
+            (2 * MB - 1, &[7]),
+            (3 * MB, &[9; 700]),
+            (4 * MB + 1000, &[5; 536]),
+        ],
+    )
+}
+
+fn imported(raw: &Raw, options: &CreateOptions) -> Disk {
+    let mut disk = Disk::default();
+    import(&mut disk, raw, &ids(), options).unwrap();
+    disk
+}
+
+fn metadata_of(disk: &Disk) -> (MetadataTable, Metadata, u64) {
+    let regions = region::read(disk)
+        .unwrap()
+        .table
+        .resolve(Some((MB, MB)))
+        .unwrap();
+    let raw: [u8; TABLE_LEN] = disk
+        .bytes(regions.metadata.offset, TABLE_LEN)
+        .try_into()
+        .unwrap();
+    (
+        MetadataTable::parse(&raw).unwrap(),
+        Metadata::read(disk, regions.metadata.offset, regions.metadata.length).unwrap(),
+        regions.metadata.offset,
+    )
+}
 
 #[test]
-#[ignore = "vhdx.write.store: not built"]
-fn a_store_is_written_only_through_the_trait() {}
+fn a_store_is_written_only_through_the_trait() {
+    let raw = sample_raw();
+    let disk = imported(&raw, &small());
+
+    // The body is flushed before the identifier and the headers, and those are flushed last.
+    let flushes: Vec<usize> = (0..disk.ops.len())
+        .filter(|&i| matches!(disk.ops[i], Op::Flush))
+        .collect();
+    assert_eq!(flushes.len(), 2);
+    assert_eq!(flushes[1], disk.ops.len() - 1);
+    let last: Vec<u64> = disk.ops[flushes[0] + 1..flushes[1]]
+        .iter()
+        .map(|op| match op {
+            Op::Write(at, _) => *at,
+            _ => panic!("only writes between the flushes"),
+        })
+        .collect();
+    assert_eq!(last, [0, 64 * 1024, 128 * 1024]);
+    assert!(disk.ops[..flushes[0]].iter().all(|op| match op {
+        Op::Write(at, _) => *at >= 192 * 1024,
+        _ => true,
+    }));
+
+    // The GUIDs in the file are the caller's.
+    let image = open(&disk);
+    assert_eq!(image.file_write_guid(), ids().file_write_guid);
+    assert_eq!(image.data_write_guid(), ids().data_write_guid);
+    assert_eq!(image.virtual_disk_id(), ids().virtual_disk_id);
+
+    // A store that is not empty is refused before it is touched.
+    let mut used = Disk::default();
+    used.set_len(1).unwrap();
+    assert_eq!(
+        create(&mut used, MB, &ids(), &small()),
+        Err(Error::Invalid("store is not empty"))
+    );
+    assert_eq!(used.ops.len(), 1);
+
+    // A failure of any single operation ends the call with that error, and nothing follows it.
+    for i in 0..disk.ops.len() {
+        let mut failing = Disk {
+            fail_at: Some(i),
+            ..Disk::default()
+        };
+        assert_eq!(
+            import(&mut failing, &raw, &ids(), &small()),
+            Err(Error::Source),
+            "operation {i}"
+        );
+        assert_eq!(failing.ops.len(), i);
+    }
+}
 
 #[test]
-#[ignore = "vhdx.write.create: not built"]
-fn a_created_image_reads_back_as_zeros() {}
+fn a_created_image_reads_back_as_zeros() {
+    for (size, block, lss, pss) in [
+        (512, MB, 512, 512),
+        (3 * MB + 512, MB, 512, 4096),
+        (64 * MB, 32 * MB, 4096, 4096),
+        (300 * MB, 256 * MB, 512, 4096),
+    ] {
+        for fixed in [false, true] {
+            let options = CreateOptions::new()
+                .with_block_size(block as u32)
+                .with_logical_sector_size(lss)
+                .with_physical_sector_size(pss)
+                .with_fixed(fixed);
+            let mut disk = Disk::default();
+            create(&mut disk, size, &ids(), &options).unwrap();
+
+            let blocks = size.div_ceil(block);
+            let expected = 4 * MB + if fixed { blocks * block } else { 0 };
+            assert_eq!(disk.len(), expected, "{size} {block} {fixed}");
+
+            let image = open(&disk);
+            assert_eq!(image.virtual_size(), size);
+            assert_eq!(u64::from(image.block_size()), block);
+            assert_eq!(image.logical_sector_size(), lss);
+            assert_eq!(image.physical_sector_size(), pss);
+            assert!(!image.has_parent() && !image.log_replayed());
+            validate(&image);
+            if size <= 8 * MB {
+                assert!(content(&image).iter().all(|&b| b == 0));
+            }
+            for extent in image.plan_read(0, size).unwrap() {
+                match extent.unwrap() {
+                    Extent::Zero { .. } => assert!(!fixed),
+                    Extent::File { .. } => assert!(fixed),
+                    Extent::Parent { .. } => panic!("no parent"),
+                }
+            }
+            let report = inspect(&disk, Limits::default()).unwrap();
+            let kind = if fixed {
+                DiskType::Fixed
+            } else {
+                DiskType::Dynamic
+            };
+            assert_eq!(report.disk_type, kind);
+
+            // The header section: identifier, two headers that differ only in sequence number, a
+            // preallocated log that no GUID names, two equal region tables.
+            assert_eq!(disk.bytes(0, 8), b"vhdxfile");
+            let header = |at| Header::parse(&disk.bytes(at, 4096).try_into().unwrap()).unwrap();
+            let (first, second) = (header(64 * 1024), header(128 * 1024));
+            assert_eq!((first.sequence_number, second.sequence_number), (1, 2));
+            for h in [first, second] {
+                assert_eq!((h.log_offset, u64::from(h.log_length)), (MB, MB));
+                assert_eq!((h.log_guid, h.log_version, h.version), (Guid::ZERO, 0, 1));
+                assert_eq!(h.file_write_guid, ids().file_write_guid);
+                assert_eq!(h.data_write_guid, ids().data_write_guid);
+            }
+            let tables = region::read(&disk).unwrap();
+            assert!(tables.other_valid && tables.copies_agree);
+            assert!(tables.table.entries.iter().all(|e| e.required == 1));
+
+            // Every known item carries the flags of the table in 2.6.2.
+            let (table, meta, _) = metadata_of(&disk);
+            assert_eq!(meta.file_parameters.leave_block_allocated, fixed);
+            assert_eq!(table.entries().len(), 5);
+            for e in table.entries() {
+                assert!(e.is_required && !e.is_user);
+                assert_eq!(e.is_virtual_disk, e.item_id != Guid::ITEM_FILE_PARAMETERS);
+            }
+        }
+    }
+}
 
 #[test]
-#[ignore = "vhdx.write.import: not built"]
-fn an_imported_image_reads_back_as_the_raw_bytes() {}
+fn a_fixed_image_places_every_block_across_bat_pieces_and_chunks() {
+    // 9000 blocks of 1 MiB: the BAT is written in two 64 KiB pieces and holds two sector bitmap
+    // entries (chunk ratio 4096).
+    let blocks = 9000;
+    let mut disk = Disk::default();
+    create(&mut disk, blocks * MB, &ids(), &small().with_fixed(true)).unwrap();
+    assert_eq!(disk.len(), (4 + blocks) * MB);
+    let image = open(&disk);
+    validate(&image);
+    for n in 0..blocks {
+        let plan: Vec<_> = image.plan_read(n * MB, MB).unwrap().collect();
+        assert_eq!(
+            plan,
+            [Ok(Extent::File {
+                offset: (4 + n) * MB,
+                len: MB
+            })],
+            "block {n}"
+        );
+    }
+}
 
 #[test]
-#[ignore = "vhdx.write.child: not built"]
-fn a_new_child_reads_as_its_parent() {}
+fn the_largest_disk_is_created_without_holding_its_bat() {
+    let size = 64 * MB * MB;
+    let mut disk = Disk::default();
+    create(&mut disk, size, &ids(), &small()).unwrap();
+    assert!(
+        disk.pages.len() < 100,
+        "nothing but the structures is written"
+    );
+    let image = open(&disk);
+    let mut end = [1u8; 512];
+    image.read_at(size - 512, &mut end).unwrap();
+    assert_eq!(end, [0; 512]);
+    // 2^26 payload entries and 2^14 - 1 interleaved bitmap entries, rounded up to 1 MiB.
+    let regions = region::read(&disk).unwrap().table.resolve(None).unwrap();
+    assert_eq!(regions.bat.length, 513 * MB);
+}
+
+#[test]
+fn bad_arguments_leave_the_store_untouched() {
+    let raw = Raw::new(1024, &[]);
+    let mut disk = Disk::default();
+    let zero = |f: fn(&mut NewIdentity)| {
+        let mut i = ids();
+        f(&mut i);
+        i
+    };
+    for identity in [
+        zero(|i| i.file_write_guid = Guid::ZERO),
+        zero(|i| i.data_write_guid = Guid::ZERO),
+        zero(|i| i.virtual_disk_id = Guid::ZERO),
+    ] {
+        let want = Err(Error::Invalid("zero GUID"));
+        assert_eq!(create(&mut disk, MB, &identity, &small()), want);
+        assert_eq!(import(&mut disk, &raw, &identity, &small()), want);
+    }
+    for size in [0, 511, MB + 1, 64 * MB * MB + 512, u64::MAX] {
+        assert!(create(&mut disk, size, &ids(), &small()).is_err(), "{size}");
+    }
+    for options in [
+        small().with_block_size(0),
+        small().with_block_size(3 * MB as u32),
+        small().with_block_size(512 * MB as u32),
+        small().with_logical_sector_size(1024),
+        small().with_physical_sector_size(0),
+    ] {
+        assert!(create(&mut disk, MB, &ids(), &options).is_err());
+    }
+    // A raw disk must be a whole number of logical sectors.
+    for len in [0, 100, 1024] {
+        let options = small().with_logical_sector_size(4096);
+        assert!(import(&mut disk, &Raw::new(len, &[]), &ids(), &options).is_err());
+    }
+    assert!(disk.ops.is_empty());
+}
+
+#[test]
+fn an_imported_image_reads_back_as_the_raw_bytes() {
+    let raw = sample_raw();
+    for (lss, fixed) in [(512, false), (512, true)] {
+        let disk = imported(
+            &raw,
+            &small().with_logical_sector_size(lss).with_fixed(fixed),
+        );
+        // Blocks 1, 3 and 4 hold data; 0 and 2 are all zero and take no space.
+        let blocks = if fixed { 5 } else { 3 };
+        assert_eq!(disk.len(), (4 + blocks) * MB);
+        let image = open(&disk);
+        assert_eq!(image.virtual_size(), raw.len());
+        validate(&image);
+        assert_eq!(content(&image), raw.model());
+        let zero_blocks = (0..5)
+            .filter(|n| {
+                let plan = image.plan_read(n * MB, 512).unwrap().next().unwrap();
+                matches!(plan, Ok(Extent::Zero { .. }))
+            })
+            .count();
+        assert_eq!(zero_blocks, if fixed { 0 } else { 2 });
+    }
+
+    // 4096-byte sectors and a block larger than one read.
+    let raw = Raw::new(
+        6 * MB,
+        &[(0, &[1]), (3 * MB - 1, &[2, 3]), (6 * MB - 1, &[4])],
+    );
+    let options = CreateOptions::new()
+        .with_block_size(4 * MB as u32)
+        .with_logical_sector_size(4096);
+    let disk = imported(&raw, &options);
+    assert_eq!(content(&open(&disk)), raw.model());
+    assert_eq!(raw.longest.get(), IMPORT_CHUNK);
+
+    // A raw disk of zeros allocates nothing.
+    let disk = imported(&Raw::new(8 * MB, &[]), &small());
+    assert_eq!(disk.len(), 4 * MB);
+
+    // The source's failure is reported, and what is left does not open.
+    let mut raw = sample_raw();
+    raw.fail_from = 3 * MB;
+    let mut disk = Disk::default();
+    assert_eq!(
+        import(&mut disk, &raw, &ids(), &small()),
+        Err(Error::Source)
+    );
+    assert!(Image::open(&disk, &OpenOptions::new()).is_err());
+}
+
+fn child_of(parent: &Disk) -> Disk {
+    let mut child = Disk::default();
+    let parent = open(parent);
+    create_child(
+        &mut child,
+        &parent,
+        &child_ids(),
+        &paths(),
+        &ChildOptions::new(),
+    )
+    .unwrap();
+    child
+}
+
+#[test]
+fn a_new_child_reads_as_its_parent() {
+    let raw = sample_raw();
+    for lss in [512, 4096] {
+        let raw = Raw::new(
+            raw.len().next_multiple_of(4096),
+            &[(2 * MB - 1, &[7]), (3 * MB, &[9; 700])],
+        );
+        let parent = imported(&raw, &small().with_logical_sector_size(lss));
+        let before = parent.ops.len();
+        let child = child_of(&parent);
+        assert_eq!(parent.ops.len(), before);
+        assert_eq!(child.len(), 4 * MB, "no block is allocated");
+
+        let image = Image::open_chain(&child, &OpenOptions::new(), &mut Only(&parent)).unwrap();
+        assert!(image.has_parent());
+        assert_eq!(image.block_size(), DEFAULT_CHILD_BLOCK_SIZE);
+        assert_eq!(image.virtual_size(), raw.len());
+        assert_eq!(image.logical_sector_size(), lss);
+        assert_eq!(image.physical_sector_size(), 4096);
+        assert_eq!(image.virtual_disk_id(), ids().virtual_disk_id);
+        assert_eq!(image.file_write_guid(), child_ids().file_write_guid);
+        assert_eq!(image.data_write_guid(), child_ids().data_write_guid);
+        validate(&image);
+        assert_eq!(content(&image), raw.model());
+        assert!(
+            image
+                .plan_read(0, raw.len())
+                .unwrap()
+                .all(|e| matches!(e, Ok(Extent::Parent { .. })))
+        );
+
+        // A child of the child, through the whole chain.
+        let mut grandchild = Disk::default();
+        let identity = ChildIdentity {
+            file_write_guid: guid(0x31),
+            data_write_guid: guid(0x32),
+        };
+        let options = ChildOptions::new().with_block_size(MB as u32);
+        create_child(&mut grandchild, &image, &identity, &paths(), &options).unwrap();
+        let mut files = Chain(vec![&child, &parent].into_iter());
+        let all = Image::open_chain(&grandchild, &OpenOptions::new(), &mut files).unwrap();
+        assert_eq!(content(&all), raw.model());
+        assert_eq!(u64::from(all.block_size()), MB);
+    }
+}
+
+/// Hands out parents in order.
+struct Chain<'a>(std::vec::IntoIter<&'a Disk>);
+
+impl<'a> ParentOpener<&'a Disk> for Chain<'a> {
+    fn open_parent(&mut self, _: &[Candidate<'_>]) -> Result<Option<&'a Disk>, Error> {
+        Ok(self.0.next())
+    }
+}
+
+#[test]
+fn a_child_of_a_parent_this_writer_did_not_make_reads_as_it() {
+    let mut builder = ImageBuilder::new(3 * MB, MB as u32, 512).windows_layout();
+    builder.present_block(1, |i| (i % 251) as u8);
+    let parent_bytes = builder.build();
+    let parent = Image::open(&parent_bytes[..], &OpenOptions::new()).unwrap();
+    let mut child = Disk::default();
+    let paths = ParentPaths {
+        relative: Some("parent.vhdx"),
+        ..ParentPaths::default()
+    };
+    create_child(
+        &mut child,
+        &parent,
+        &child_ids(),
+        &paths,
+        &ChildOptions::new(),
+    )
+    .unwrap();
+    let child_bytes = child.bytes(0, child.len() as usize);
+    let mut opener = PathOpener::new(vec![("parent.vhdx", &parent_bytes[..])]);
+    let chain = Image::open_chain(&child_bytes[..], &OpenOptions::new(), &mut opener).unwrap();
+    assert_eq!(content(&chain), content(&parent));
+    assert_eq!(chain.virtual_disk_id(), parent.virtual_disk_id());
+}
+
+#[test]
+fn a_child_locator_holds_the_linkage_and_the_callers_paths() {
+    let parent = imported(&sample_raw(), &small());
+    let child = child_of(&parent);
+    let image = open(&child);
+    let entries: Vec<(&str, &str)> = image
+        .parent_locator()
+        .unwrap()
+        .entries()
+        .iter()
+        .map(|e| (e.key.as_str(), e.value.as_str()))
+        .collect();
+    let linkage = braced(ids().data_write_guid);
+    let p = paths();
+    assert_eq!(
+        entries,
+        [
+            ("parent_linkage", linkage.as_str()),
+            ("relative_path", p.relative.unwrap()),
+            ("volume_path", p.volume.unwrap()),
+            ("absolute_win32_path", p.absolute_win32.unwrap()),
+        ]
+    );
+    // A linkage with letters in it is written in lowercase.
+    let identity = NewIdentity {
+        data_write_guid: guid(0xAB),
+        ..ids()
+    };
+    let mut other = Disk::default();
+    create(&mut other, MB, &identity, &small()).unwrap();
+    assert_eq!(
+        open(&child_of(&other))
+            .parent_locator()
+            .unwrap()
+            .get("parent_linkage"),
+        Some("{abababab-abab-abab-abab-abababababab}")
+    );
+}
+
+/// Append an entry to a created image's metadata table, its bytes at `at` within the region.
+fn add_item(disk: &mut Disk, id: Guid, flags: u32, at: u32, bytes: &[u8]) {
+    let (table, _, region) = metadata_of(disk);
+    let count = table.entries().len();
+    let mut entry = [0u8; 32];
+    entry[..16].copy_from_slice(id.as_bytes());
+    entry[16..20].copy_from_slice(&at.to_le_bytes());
+    entry[20..24].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    entry[24..28].copy_from_slice(&flags.to_le_bytes());
+    disk.put(region + 32 + 32 * count as u64, &entry);
+    disk.put(region + 10, &(count as u16 + 1).to_le_bytes());
+    if !bytes.is_empty() {
+        disk.put(region + u64::from(at), bytes);
+    }
+}
+
+#[test]
+fn a_child_copies_every_virtual_disk_item_and_no_file_item() {
+    let mut parent = imported(&sample_raw(), &small());
+    // 1 IsUser, 2 IsVirtualDisk, 4 IsRequired.
+    add_item(
+        &mut parent,
+        guid(0xA1),
+        1 | 2,
+        0x11000,
+        b"user, of the disk",
+    );
+    add_item(&mut parent, guid(0xA2), 1, 0x12000, b"user, of the file");
+    add_item(&mut parent, guid(0xA3), 2, 0x13000, b"system, of the disk");
+    add_item(&mut parent, guid(0xA4), 0, 0x14000, b"system, of the file");
+    add_item(&mut parent, guid(0xA5), 1 | 2, 0, b"");
+    let child = child_of(&parent);
+
+    let (table, _, region) = metadata_of(&child);
+    let items: Vec<(Guid, bool, bool, Vec<u8>)> = table
+        .entries()
+        .iter()
+        .filter(|e| (0xA1..=0xA5).any(|n| e.item_id == guid(n)))
+        .map(|e| {
+            let bytes = child.bytes(region + u64::from(e.offset), e.length as usize);
+            (e.item_id, e.is_user, e.is_required, bytes)
+        })
+        .collect();
+    assert_eq!(
+        items,
+        [
+            (guid(0xA1), true, false, b"user, of the disk".to_vec()),
+            (guid(0xA3), false, false, b"system, of the disk".to_vec()),
+            (guid(0xA5), true, false, Vec::new()),
+        ]
+    );
+    // FileParameters, four known disk items, three copied, the locator.
+    assert_eq!(table.entries().len(), 9);
+    assert!(table.system_item(&Guid::ITEM_PARENT_LOCATOR).is_some());
+    Image::open_chain(&child, &OpenOptions::new(), &mut Only(&parent)).unwrap();
+}
+
+#[test]
+fn a_child_of_items_over_the_cap_is_a_limit() {
+    let mut parent = imported(&sample_raw(), &small());
+    // 17 items of 1 MiB do not fit the 1 MiB region this writer makes, so move the region to the
+    // end of the file, enlarge it and point both region tables at it.
+    let bytes = vec![0x5A; MB as usize];
+    let regions = region::read(&parent).unwrap().table.resolve(None).unwrap();
+    let old = parent.bytes(regions.metadata.offset, MB as usize);
+    let moved = parent.len();
+    parent.put(moved, &old);
+    parent.put(moved + 18 * MB - 1, &[0]);
+    let mut table = parent.bytes(192 * 1024, 64 * 1024);
+    let entry = 16 + 32;
+    table[entry + 16..entry + 24].copy_from_slice(&moved.to_le_bytes());
+    table[entry + 24..entry + 28].copy_from_slice(&(18 * MB as u32).to_le_bytes());
+    table[4..8].fill(0);
+    let crc = checksum(&table);
+    table[4..8].copy_from_slice(&crc.to_le_bytes());
+    parent.put(192 * 1024, &table);
+    parent.put(256 * 1024, &table);
+    for i in 0..17u8 {
+        add_item(
+            &mut parent,
+            guid(0x60 + i),
+            1 | 2,
+            (u32::from(i) + 1) * MB as u32,
+            &bytes,
+        );
+    }
+    let mut child = Disk::default();
+    let image = open(&parent);
+    assert_eq!(
+        create_child(
+            &mut child,
+            &image,
+            &child_ids(),
+            &paths(),
+            &ChildOptions::new()
+        ),
+        Err(Error::Limit("parent virtual disk metadata"))
+    );
+    assert!(child.ops.is_empty());
+}
+
+#[test]
+fn a_child_is_refused_for_bad_arguments_and_parents() {
+    let parent_disk = imported(&sample_raw(), &small());
+    let parent = open(&parent_disk);
+    let mut out = Disk::default();
+    let mut refused = |parent: &Image<&Disk>, identity: ChildIdentity, paths: ParentPaths<'_>| {
+        let result = create_child(&mut out, parent, &identity, &paths, &ChildOptions::new());
+        assert!(out.ops.is_empty());
+        result.unwrap_err()
+    };
+    let with = |file, data| ChildIdentity {
+        file_write_guid: file,
+        data_write_guid: data,
+    };
+    let good = child_ids();
+    for identity in [
+        with(Guid::ZERO, good.data_write_guid),
+        with(good.file_write_guid, Guid::ZERO),
+        with(ids().file_write_guid, good.data_write_guid),
+        with(good.file_write_guid, ids().data_write_guid),
+    ] {
+        assert!(matches!(
+            refused(&parent, identity, paths()),
+            Error::Invalid(_)
+        ));
+    }
+
+    let none = ParentPaths::default();
+    let long = "a".repeat(32768);
+    for bad in [
+        none,
+        ParentPaths {
+            relative: Some(""),
+            ..none
+        },
+        ParentPaths {
+            relative: Some(r"\base.vhdx"),
+            ..none
+        },
+        ParentPaths {
+            relative: Some("../base.vhdx"),
+            ..none
+        },
+        ParentPaths {
+            relative: Some(r"d:\base.vhdx"),
+            ..none
+        },
+        ParentPaths {
+            relative: Some("a\0b"),
+            ..none
+        },
+        ParentPaths {
+            relative: Some(&long),
+            ..none
+        },
+        ParentPaths {
+            volume: Some(r"\\?\d:\base.vhdx"),
+            ..paths()
+        },
+        ParentPaths {
+            absolute_win32: Some(r"d:\base.vhdx"),
+            ..paths()
+        },
+        ParentPaths {
+            absolute_win32: Some(r"\\?\"),
+            ..paths()
+        },
+    ] {
+        assert!(
+            matches!(refused(&parent, good, bad), Error::Invalid(_)),
+            "{bad:?}"
+        );
+    }
+    // The longest value a 16-bit length holds is accepted.
+    let longest = "a".repeat(32767);
+    let mut child = Disk::default();
+    let ok = ParentPaths {
+        relative: Some(&longest),
+        ..none
+    };
+    create_child(&mut child, &parent, &good, &ok, &ChildOptions::new()).unwrap();
+    assert_eq!(
+        open(&child).parent_locator().unwrap().get("relative_path"),
+        Some(longest.as_str())
+    );
+
+    assert!(
+        create_child(
+            &mut Disk::default(),
+            &parent,
+            &good,
+            &paths(),
+            &ChildOptions::new().with_block_size(1000)
+        )
+        .is_err()
+    );
+    assert_eq!(
+        create_child(&mut child, &parent, &good, &paths(), &ChildOptions::new()),
+        Err(Error::Invalid("store is not empty"))
+    );
+
+    // A differencing parent without its chain, and a grandparent's FileWriteGuid.
+    let middle = child_of(&parent_disk);
+    let alone = open(&middle);
+    let next = with(guid(0x31), guid(0x32));
+    assert_eq!(
+        refused(&alone, next, paths()),
+        Error::Invalid("parent chain not opened")
+    );
+    let chain = Image::open_chain(&middle, &OpenOptions::new(), &mut Only(&parent_disk)).unwrap();
+    assert_eq!(
+        refused(&chain, with(ids().file_write_guid, guid(0x32)), paths()),
+        Error::Invalid("child FileWriteGuid equals an ancestor's")
+    );
+}
+
+#[test]
+fn a_child_of_a_parent_with_a_pending_log_is_refused() {
+    let mut parent = imported(&sample_raw(), &small());
+    // Made while the parent was clean, so that the log below is an ancestor's.
+    let middle = child_of(&parent);
+    let log_guid = guid(0x7E);
+    parent.put(
+        MB,
+        &windows_log(log_guid, WIN_SEQ, 3 * MB + 512 * 1024, &[0; 4096]),
+    );
+    for at in [64 * 1024, 128 * 1024] {
+        let mut h = parent.bytes(at, 4096);
+        h[48..64].copy_from_slice(log_guid.as_bytes());
+        h[4..8].fill(0);
+        let crc = checksum(&h);
+        h[4..8].copy_from_slice(&crc.to_le_bytes());
+        parent.put(at, &h);
+    }
+    let replaying = OpenOptions::new().with_log_replay(true);
+    let image = Image::open(&parent, &replaying).unwrap();
+    assert!(image.log_replayed());
+    let mut child = Disk::default();
+    assert_eq!(
+        create_child(
+            &mut child,
+            &image,
+            &child_ids(),
+            &paths(),
+            &ChildOptions::new()
+        ),
+        Err(Error::Unsupported("parent with a pending log"))
+    );
+    assert!(child.ops.is_empty());
+    let chain = Image::open_chain(&middle, &replaying, &mut Only(&parent)).unwrap();
+    let identity = ChildIdentity {
+        file_write_guid: guid(0x31),
+        data_write_guid: guid(0x32),
+    };
+    assert_eq!(
+        create_child(
+            &mut child,
+            &chain,
+            &identity,
+            &paths(),
+            &ChildOptions::new()
+        ),
+        Err(Error::Unsupported("parent with a pending log"))
+    );
+    assert!(child.ops.is_empty());
+}
+
+/// How much of one unflushed operation survives a cut.
+#[derive(Clone, Copy)]
+enum Kept {
+    No,
+    All,
+    FirstSector,
+    AllButFirstSector,
+}
+
+fn apply(disk: &mut Disk, op: &Op, kept: Kept, sector: usize) {
+    match (op, kept) {
+        (_, Kept::No) | (Op::Flush, _) => {}
+        (Op::SetLen(len), _) => disk.resize(*len),
+        (Op::Write(at, bytes), Kept::All) => disk.put(*at, bytes),
+        (Op::Write(at, bytes), Kept::FirstSector) => {
+            disk.put(*at, &bytes[..sector.min(bytes.len())]);
+        }
+        (Op::Write(at, bytes), Kept::AllButFirstSector) => {
+            if bytes.len() > sector {
+                disk.put(at + sector as u64, &bytes[sector..]);
+            }
+        }
+    }
+}
+
+/// Every cut point of `ops`: after each, the flushed operations are there and any part of each
+/// unflushed one. Exhaustive while the combinations are few, else a fixed pseudo-random sample.
+/// Returns how many states were judged to open and how many not.
+fn cut_everywhere(ops: &[Op], sector: usize, judge: &mut dyn FnMut(&Disk) -> bool) -> (u32, u32) {
+    const ALL: [Kept; 4] = [
+        Kept::No,
+        Kept::All,
+        Kept::FirstSector,
+        Kept::AllButFirstSector,
+    ];
+    const EXHAUSTIVE: u64 = 4096;
+    let (mut opened, mut refused) = (0, 0);
+    let mut random = 0x9E37_79B9_7F4A_7C15u64;
+    let mut stable = Disk::default();
+    let mut flushed = 0;
+    for cut in 0..=ops.len() {
+        if cut > 0 && matches!(ops[cut - 1], Op::Flush) {
+            for op in &ops[flushed..cut] {
+                apply(&mut stable, op, Kept::All, sector);
+            }
+            flushed = cut;
+        }
+        let pending = &ops[flushed..cut];
+        let choices: Vec<u64> = pending
+            .iter()
+            .map(|op| match op {
+                Op::Write(_, b) if b.len() > sector => 4,
+                _ => 2,
+            })
+            .collect();
+        let total = choices
+            .iter()
+            .try_fold(1u64, |n, &c| n.checked_mul(c).filter(|&n| n <= EXHAUSTIVE));
+        for state in 0..total.unwrap_or(EXHAUSTIVE) {
+            let mut disk = stable.clone();
+            let mut rest = state;
+            for (op, &n) in pending.iter().zip(&choices) {
+                let pick = if total.is_some() {
+                    let pick = rest % n;
+                    rest /= n;
+                    pick
+                } else if state < 2 {
+                    state
+                } else {
+                    random ^= random << 13;
+                    random ^= random >> 7;
+                    random ^= random << 17;
+                    // Mostly kept, so that states close to complete come up.
+                    if random % 8 < 5 { 1 } else { (random >> 8) % n }
+                };
+                apply(&mut disk, op, ALL[pick as usize], sector);
+            }
+            if judge(&disk) {
+                opened += 1;
+            } else {
+                refused += 1;
+            }
+        }
+    }
+    (opened, refused)
+}
+
+/// Everything a reader can see of an image, or `None` when it does not open. A state that opens and
+/// then fails a check or a read is a test failure.
+fn seen(disk: &Disk, parent: Option<&Disk>) -> Option<(Vec<Guid>, u64, u32, Vec<u8>)> {
+    let options = OpenOptions::new().with_log_replay(true);
+    let image = match parent {
+        None => Image::open(disk, &options),
+        Some(p) => Image::open_chain(disk, &options, &mut Only(p)),
+    }
+    .ok()?;
+    validate(&image);
+    Some((
+        vec![
+            image.file_write_guid(),
+            image.data_write_guid(),
+            image.virtual_disk_id(),
+        ],
+        image.virtual_size(),
+        image.block_size(),
+        content(&image),
+    ))
+}
+
+fn check_cuts(done: &Disk, parent: Option<&Disk>, sector: usize) {
+    let complete = seen(done, parent).unwrap();
+    let (opened, refused) = cut_everywhere(&done.ops, sector, &mut |disk| {
+        seen(disk, parent).is_some_and(|got| {
+            assert!(got == complete, "a cut state opens and differs");
+            true
+        })
+    });
+    assert!(opened > 1 && refused > 1, "{opened} {refused}");
+}
+
+#[test]
+fn every_cut_of_a_creation_opens_complete_or_not_at_all() {
+    for (lss, fixed) in [(512, false), (4096, false), (512, true)] {
+        let options = small().with_logical_sector_size(lss).with_fixed(fixed);
+        let mut disk = Disk::default();
+        create(&mut disk, 3 * MB, &ids(), &options).unwrap();
+        check_cuts(&disk, None, lss as usize);
+
+        let raw = Raw::new(3 * MB, &[(0, &[3; 5000]), (2 * MB + 9000, &[4; 10])]);
+        check_cuts(&imported(&raw, &options), None, lss as usize);
+    }
+    let parent = imported(&sample_raw(), &small());
+    check_cuts(&child_of(&parent), Some(&parent), 512);
+}
+
+#[test]
+fn a_new_block_of_an_import_is_described_by_the_bat() {
+    let disk = imported(&sample_raw(), &small());
+    let regions = region::read(&disk).unwrap().table.resolve(None).unwrap();
+    let states: Vec<u64> = (0..5)
+        .map(|i| {
+            u64::from_le_bytes(
+                disk.bytes(regions.bat.offset + 8 * i, 8)
+                    .try_into()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(states, [0, 6 | (4 << 20), 0, 6 | (5 << 20), 6 | (6 << 20)]);
+    assert_eq!(
+        PayloadState::from_raw((states[1] & 7) as u8),
+        Ok(PayloadState::FullyPresent)
+    );
+}
 
 #[test]
 #[ignore = "vhdx.write.cli: not built"]

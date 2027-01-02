@@ -3,6 +3,8 @@
 Written 2027-01-01 at the owner's request ("Plan the writer"). The owner gave the go for phases 0 and 1 the same day
 ("Build phases 0 and 1"); later phases wait for another. Section numbers are [MS-VHDX] and were
 read from the extracted text on this date.
+Built since: the library part of phases 0 and 1 (`src/write.rs`; choices in `docs/sources.md`, "Writer, phases 0 and 1");
+the `vhdkit-cli` commands are not built.
 
 ## Why
 

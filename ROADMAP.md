@@ -152,6 +152,6 @@ A section number appears in an Anchor only after it was read; "unread" or "not f
   owner may still change it.
 - **D9, GUID byte order. Closed 2026-12-03.** [MS-VHDX] does not state it (R7); the crate uses the [MS-DTYP] packet
   representation, confirmed on the region GUIDs of seven real VHDX files (`docs/sources.md`, "Real-image check").
-- **D10, a writer. Planned 2027-01-01; the owner gave the go for phases 0 and 1 (rows of M6) the same day.** The plan, its phases, the
+- **D10, a writer. Planned 2027-01-01; the owner gave the go for phases 0 and 1 (rows of M6) the same day, and for phase 2 (rows of M7) after the Windows check.** The plan, its phases, the
   open choices W1 to W4 and the change to the read-only rule it needs are in `docs/writer-plan.md`. Built so far:
   `vhdx.write.store`, `.create`, `.import`, `.child` (with the defaults of W1 to W4); `.cli` (the `vhdkit-cli` commands `import` and `child`); later phases are open.

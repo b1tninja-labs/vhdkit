@@ -4,8 +4,8 @@
 
 - `vhdkit`: new off-by-default `write` feature (`vhdkit::write`, `vhdkit::ByteStore`): create an empty dynamic or
   fixed image, import a raw disk, and create an empty differencing child of a parent. Only an empty store is written;
-  there is no writing into an existing image. Created images have been read back by this crate's reader only: **Windows
-  has not opened them**. Without the feature the API does not change.
+  there is no writing into an existing image. Windows has read back one imported dynamic image
+  and an empty child of it; other shapes are checked with this crate's reader only. Without the feature the API does not change.
 - `vhdkit-cli`: new `import` (a raw disk file into a new VHDX) and `child` (an empty differencing child of a parent)
   commands. The output is published only when complete and never over an input or an existing VHDX file. The CLI now
   needs the library's `write` feature and depends on `getrandom` for the new GUIDs.

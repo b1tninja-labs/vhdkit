@@ -431,3 +431,13 @@ read back by this crate's reader only; **nothing has been opened by Windows**.
   created image stay `NOT_PRESENT`, as in Windows-written files.
 - A fixed image has every block `PAYLOAD_BLOCK_FULLY_PRESENT` and `LeaveBlockAllocated` set; its zeros are left to the
   store's growth.
+
+## Windows acceptance of written images (2027-01-01)
+
+Windows 11, build 26300, elevated, `vhdkit-cli` built from `247027f`: a 64 MiB raw disk (zeros, with random bytes at
+1 to 9 MiB and 40 to 41 MiB) was imported with 2 MiB blocks, and an empty child made from it. For each, `Get-VHD`
+reported the type and sizes (`Dynamic`; `Differencing` with the base as parent), `Test-VHD` raised nothing,
+`Mount-VHD -ReadOnly` attached it, and the SHA-256 of the attached disk's 64 MiB equalled the raw file's. This covers
+the `\\?\` absolute path alongside a relative one (W1), no `parent_linkage2` (W2) and a new child `DataWriteGuid` (W4)
+as far as opening goes; it does not show which path Windows used. Not tried: fixed images, 4096-byte logical sectors,
+a moved chain, a grandchild. `vhdx.write.windows` stays open for written images and log replay.

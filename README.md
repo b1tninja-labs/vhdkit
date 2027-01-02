@@ -14,8 +14,9 @@ disk converted to VHDX (`import`) and an empty differencing child of a parent (`
 every GUID and the parent paths. It does not write into an existing image. `vhdkit-cli import` and `vhdkit-cli child`
 use it.
 
-What it has been checked against: this crate's own reader, including cuts between flushes. **Windows has not opened a
-created image**, so do not rely on one until it has (`ROADMAP.md`, `vhdx.write.windows`). A child records its parent's
+What it has been checked against: this crate's own reader, including cuts between flushes; and on 2027-01-01 Windows (build 26300) attached one
+imported dynamic image and an empty child of it and read back the source bytes (`docs/sources.md`). Fixed images,
+4096-byte logical sectors and other sizes have not been tried with Windows. A child records its parent's
 `DataWriteGuid`: writing to the parent afterwards breaks the child, so keep parents read-only.
 
 Published on crates.io as `vhdkit` (0.1.0 on 2026-12-05, 0.1.1 on 2026-12-14), with the `vhdkit-cli` command-line front end

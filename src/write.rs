@@ -3,7 +3,8 @@
 //! Three things are built: an empty dynamic or fixed image ([`create`]), an image holding the bytes
 //! of a raw stream ([`import`]) and an empty differencing child of a parent ([`create_child`]).
 //! Nothing here writes into an existing image: the store must be empty. The output is read back by
-//! this crate's reader; **acceptance by Windows has not been checked**.
+//! this crate's reader; Windows has been tried on one imported dynamic image and an empty child of it
+//! (`docs/sources.md`), and on nothing else.
 //!
 //! # What the caller supplies
 //!

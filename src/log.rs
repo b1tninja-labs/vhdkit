@@ -387,6 +387,24 @@ impl Overlay {
         self.head_sequence_number
     }
 
+    /// The visible part of the replayed writes, in file order and disjoint: offset, length and
+    /// the bytes, or `None` for zeros.
+    #[cfg(feature = "write")]
+    pub(crate) fn writes(&self) -> impl Iterator<Item = (u64, u64, Option<&[u8]>)> {
+        self.segments.iter().map(|(&at, seg)| {
+            let bytes = match &self.ops[seg.op] {
+                Op::Zero { .. } => None,
+                // A segment of a data write lies inside its 4 KB.
+                Op::Data { bytes, .. } => {
+                    let first = usize::try_from(seg.skip).unwrap_or(SECTOR_SIZE);
+                    let len = usize::try_from(seg.len).unwrap_or(0);
+                    bytes.get(first..first + len)
+                }
+            };
+            (at, seg.len, bytes)
+        })
+    }
+
     /// Lay the overlay over `base`.
     #[must_use]
     pub const fn over<'a, S: ByteSource + ?Sized>(&'a self, base: &'a S) -> Replayed<'a, S> {

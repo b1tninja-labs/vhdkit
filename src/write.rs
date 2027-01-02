@@ -1,10 +1,14 @@
-//! Creation of new VHDX images (`ROADMAP.md` D10, `docs/writer-plan.md`), behind the `write` feature.
+//! Writing VHDX images (`ROADMAP.md` D10, `docs/writer-plan.md`), behind the `write` feature.
 //!
 //! Three things are built: an empty dynamic or fixed image ([`create`]), an image holding the bytes
 //! of a raw stream ([`import`]) and an empty differencing child of a parent ([`create_child`]).
-//! Nothing here writes into an existing image: the store must be empty. The output is read back by
-//! this crate's reader; Windows has been tried on one imported dynamic image and an empty child of it
-//! (`docs/sources.md`), and on nothing else.
+//! They write only into an empty store. The output is read back by this crate's reader; Windows has
+//! been tried on one imported dynamic image and an empty child of it (`docs/sources.md`), and on
+//! nothing else.
+//!
+//! An existing image is opened writably with [`Session`]: it updates the headers, applies a pending
+//! log to the file and can replace a child's parent locator paths. **It does not write disk data
+//! yet**, and Windows has not opened anything it wrote.
 //!
 //! # What the caller supplies
 //!
@@ -41,10 +45,12 @@ use crate::bat::{self, Geometry};
 use crate::disk::Image;
 use crate::header::{
     FILE_TYPE_OFFSET, FILE_TYPE_SIGNATURE, FILE_TYPE_SIZE, HEADER_1_OFFSET, HEADER_2_OFFSET,
-    HEADER_SIGNATURE, HEADER_SIZE, SUPPORTED_LOG_VERSION, SUPPORTED_VERSION,
+    HEADER_SIGNATURE, HEADER_SIZE, Header, SUPPORTED_LOG_VERSION, SUPPORTED_VERSION,
 };
 use crate::meta::{self, MetadataTable};
 use crate::{ByteSource, Error, Guid, MIB, crc32c, log, parent, region};
+
+pub use crate::session::{Session, SessionIdentity, SessionOptions};
 
 /// A [`ByteSource`] that can also be written: what an image is created in.
 ///
@@ -313,7 +319,7 @@ pub fn import<T: ByteStore + ?Sized, S: ByteSource + ?Sized>(
 /// `DataWriteGuid` as `parent_linkage` and the paths given; no `parent_linkage2` is written
 /// (`docs/writer-plan.md`, W2).
 ///
-/// A parent with a pending log is refused: replaying it into the file is not built.
+/// A parent with a pending log is refused ([`Session`] applies one to the file).
 ///
 /// A differencing `parent` must have been opened with its whole chain
 /// ([`Image::open_chain`]), so that the new `FileWriteGuid` can be compared with every ancestor's.
@@ -555,6 +561,28 @@ fn copy_virtual_disk_items<P: ByteSource>(
 /// The parent locator item of the VHDX type (2.6.2.6 to 2.6.2.6.3): a 20-byte header, 12-byte
 /// entries, then the UTF-16LE strings.
 fn encode_locator(linkage: Guid, paths: &ParentPaths<'_>) -> Result<Vec<u8>, Error> {
+    check_paths(paths)?;
+    let mut text = String::from("{");
+    for c in alloc::format!("{linkage}").chars() {
+        text.push(c.to_ascii_lowercase());
+    }
+    text.push('}');
+
+    let mut pairs: Vec<(&str, &str)> = alloc::vec![(parent::KEY_PARENT_LINKAGE, &text)];
+    for (key, path) in [
+        (parent::KEY_RELATIVE_PATH, paths.relative),
+        (parent::KEY_VOLUME_PATH, paths.volume),
+        (parent::KEY_ABSOLUTE_WIN32_PATH, paths.absolute_win32),
+    ] {
+        if let Some(path) = path {
+            pairs.push((key, path));
+        }
+    }
+    encode_locator_pairs(&pairs)
+}
+
+/// The rules of the three path entries: at least one, and each well formed.
+pub(crate) fn check_paths(paths: &ParentPaths<'_>) -> Result<(), Error> {
     const RELATIVE: Error = Error::Invalid("relative parent path");
     const VOLUME: Error = Error::Invalid("volume parent path");
     const ABSOLUTE: Error = Error::Invalid("absolute parent path");
@@ -577,21 +605,10 @@ fn encode_locator(linkage: Guid, paths: &ParentPaths<'_>) -> Result<Vec<u8>, Err
     {
         return Err(ABSOLUTE);
     }
-    let mut text = String::from("{");
-    for c in alloc::format!("{linkage}").chars() {
-        text.push(c.to_ascii_lowercase());
-    }
-    text.push('}');
-
-    let mut pairs: Vec<(&str, &str)> = alloc::vec![(parent::KEY_PARENT_LINKAGE, &text)];
-    for (key, path, error) in [
-        (parent::KEY_RELATIVE_PATH, paths.relative, RELATIVE),
-        (parent::KEY_VOLUME_PATH, paths.volume, VOLUME),
-        (
-            parent::KEY_ABSOLUTE_WIN32_PATH,
-            paths.absolute_win32,
-            ABSOLUTE,
-        ),
+    for (path, error) in [
+        (paths.relative, RELATIVE),
+        (paths.volume, VOLUME),
+        (paths.absolute_win32, ABSOLUTE),
     ] {
         if let Some(path) = path {
             // A value length is 16 bits (2.6.2.6.2), and a string holds no NUL.
@@ -599,17 +616,20 @@ fn encode_locator(linkage: Guid, paths: &ParentPaths<'_>) -> Result<Vec<u8>, Err
             if path.contains('\0') || bytes > usize::from(u16::MAX) {
                 return Err(error);
             }
-            pairs.push((key, path));
         }
     }
-    if pairs.len() == 1 {
+    if paths.relative.is_none() && paths.volume.is_none() && paths.absolute_win32.is_none() {
         return Err(Error::Invalid("no parent path"));
     }
+    Ok(())
+}
 
+/// A locator item of the VHDX type holding `pairs` in order.
+pub(crate) fn encode_locator_pairs(pairs: &[(&str, &str)]) -> Result<Vec<u8>, Error> {
     let mut out = alloc::vec![0u8; parent::HEADER_SIZE + parent::ENTRY_SIZE * pairs.len()];
     out[..16].copy_from_slice(Guid::LOCATOR_TYPE_VHDX.as_bytes());
-    // At most four pairs.
-    put16(&mut out, 18, u16::try_from(pairs.len()).unwrap_or(u16::MAX));
+    let count = u16::try_from(pairs.len()).map_err(|_| Error::Limit("parent locator entries"))?;
+    put16(&mut out, 18, count);
     for (i, (key, value)) in pairs.iter().enumerate() {
         let at = parent::HEADER_SIZE + parent::ENTRY_SIZE * i;
         for (string, offset_at, length_at) in [(key, at, at + 8), (value, at + 4, at + 10)] {
@@ -617,7 +637,7 @@ fn encode_locator(linkage: Guid, paths: &ParentPaths<'_>) -> Result<Vec<u8>, Err
             for unit in string.encode_utf16() {
                 out.extend_from_slice(&unit.to_le_bytes());
             }
-            // Bounded above: four strings of at most 64 KiB each.
+            // A path is checked to fit; a kept entry was read from such a field.
             let length = u16::try_from(out.len() - start).map_err(|_| Error::Limit("path"))?;
             let start = u32::try_from(start).map_err(|_| Error::Limit("path"))?;
             put32(&mut out, offset_at, start);
@@ -843,16 +863,31 @@ fn file_type_identifier() -> [u8; FILE_TYPE_SIZE] {
 
 /// A header of a file with no log to replay (2.2.2): `log` is the preallocated region.
 fn header(sequence: u64, new: &Blueprint, log: (u64, u32)) -> Vec<u8> {
+    encode_header(&Header {
+        checksum: 0,
+        sequence_number: sequence,
+        file_write_guid: new.file_write_guid,
+        data_write_guid: new.data_write_guid,
+        log_guid: Guid::ZERO,
+        log_version: SUPPORTED_LOG_VERSION,
+        version: SUPPORTED_VERSION,
+        log_length: log.1,
+        log_offset: log.0,
+    })
+}
+
+/// The 4 KB of a header (2.2.2), its checksum computed; `header.checksum` is ignored.
+pub(crate) fn encode_header(header: &Header) -> Vec<u8> {
     let mut out = alloc::vec![0u8; HEADER_SIZE];
     out[..4].copy_from_slice(&HEADER_SIGNATURE);
-    put64(&mut out, 8, sequence);
-    out[16..32].copy_from_slice(new.file_write_guid.as_bytes());
-    out[32..48].copy_from_slice(new.data_write_guid.as_bytes());
-    // Bytes 48 to 63, LogGuid, stay zero.
-    put16(&mut out, 64, SUPPORTED_LOG_VERSION);
-    put16(&mut out, 66, SUPPORTED_VERSION);
-    put32(&mut out, 68, log.1);
-    put64(&mut out, 72, log.0);
+    put64(&mut out, 8, header.sequence_number);
+    out[16..32].copy_from_slice(header.file_write_guid.as_bytes());
+    out[32..48].copy_from_slice(header.data_write_guid.as_bytes());
+    out[48..64].copy_from_slice(header.log_guid.as_bytes());
+    put16(&mut out, 64, header.log_version);
+    put16(&mut out, 66, header.version);
+    put32(&mut out, 68, header.log_length);
+    put64(&mut out, 72, header.log_offset);
     seal(&mut out);
     out
 }

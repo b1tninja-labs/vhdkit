@@ -401,6 +401,12 @@ impl Bat {
         })
     }
 
+    /// The file changed length: blocks are checked against the new one.
+    #[cfg(feature = "write")]
+    pub(crate) fn set_file_len(&mut self, len: u64) {
+        self.file_len = len;
+    }
+
     /// The geometry the table was described with.
     #[must_use]
     pub const fn geometry(&self) -> &Geometry {

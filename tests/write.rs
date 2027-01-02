@@ -13,12 +13,16 @@
     clippy::unreadable_literal
 )]
 
+extern crate alloc;
+
 mod common;
+#[path = "common/fault.rs"]
+mod fault;
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
 
 use common::{ImageBuilder, MB, PathOpener, WIN_SEQ, braced, guid, windows_log};
+use fault::{Disk, Op, Shared, cut_everywhere};
 use vhdkit::bat::PayloadState;
 use vhdkit::crc32c::checksum;
 use vhdkit::disk::{Extent, Image, OpenOptions, ParentOpener};
@@ -29,125 +33,10 @@ use vhdkit::parent::Candidate;
 use vhdkit::region;
 use vhdkit::write::{
     ChildIdentity, ChildOptions, CreateOptions, DEFAULT_CHILD_BLOCK_SIZE, IMPORT_CHUNK,
-    NewIdentity, ParentPaths, create, create_child, import,
+    NewIdentity, ParentPaths, Session, SessionIdentity, SessionOptions, create, create_child,
+    import,
 };
 use vhdkit::{ByteSource, ByteStore, Error, Guid};
-
-const PAGE: u64 = 4096;
-
-#[derive(Clone)]
-enum Op {
-    Write(u64, Vec<u8>),
-    SetLen(u64),
-    Flush,
-}
-
-/// A sparse in-memory store that records every operation and can fail one of them.
-#[derive(Clone, Default)]
-struct Disk {
-    len: u64,
-    pages: BTreeMap<u64, Box<[u8; PAGE as usize]>>,
-    ops: Vec<Op>,
-    /// Fail the operation with this index (and record nothing for it).
-    fail_at: Option<usize>,
-}
-
-impl Disk {
-    fn resize(&mut self, len: u64) {
-        if len < self.len {
-            self.pages.retain(|&p, _| p * PAGE < len);
-            if len % PAGE != 0 {
-                if let Some(page) = self.pages.get_mut(&(len / PAGE)) {
-                    page[(len % PAGE) as usize..].fill(0);
-                }
-            }
-        }
-        self.len = len;
-    }
-
-    /// Store bytes, growing the file when they end past it (what a lost `set_len` leaves a real
-    /// file to do).
-    fn put(&mut self, offset: u64, buf: &[u8]) {
-        let mut done = 0;
-        while done < buf.len() {
-            let at = offset + done as u64;
-            let within = (at % PAGE) as usize;
-            let n = (PAGE as usize - within).min(buf.len() - done);
-            let page = self
-                .pages
-                .entry(at / PAGE)
-                .or_insert_with(|| Box::new([0; PAGE as usize]));
-            page[within..within + n].copy_from_slice(&buf[done..done + n]);
-            done += n;
-        }
-        self.len = self.len.max(offset + buf.len() as u64);
-    }
-
-    fn bytes(&self, offset: u64, len: usize) -> Vec<u8> {
-        let mut out = vec![0; len];
-        self.read_at(offset, &mut out).unwrap();
-        out
-    }
-
-    fn check_fail(&self) -> Result<(), Error> {
-        if self.fail_at == Some(self.ops.len()) {
-            Err(Error::Source)
-        } else {
-            Ok(())
-        }
-    }
-}
-
-impl ByteSource for Disk {
-    fn len(&self) -> u64 {
-        self.len
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
-        if offset
-            .checked_add(buf.len() as u64)
-            .is_none_or(|end| end > self.len)
-        {
-            return Err(Error::Truncated);
-        }
-        let mut done = 0;
-        while done < buf.len() {
-            let at = offset + done as u64;
-            let within = (at % PAGE) as usize;
-            let n = (PAGE as usize - within).min(buf.len() - done);
-            match self.pages.get(&(at / PAGE)) {
-                Some(page) => buf[done..done + n].copy_from_slice(&page[within..within + n]),
-                None => buf[done..done + n].fill(0),
-            }
-            done += n;
-        }
-        Ok(())
-    }
-}
-
-impl ByteStore for Disk {
-    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), Error> {
-        self.check_fail()?;
-        // The trait's contract: the writer sets the length first and never writes past it.
-        assert!(offset + buf.len() as u64 <= self.len, "write past the end");
-        self.put(offset, buf);
-        self.ops.push(Op::Write(offset, buf.to_vec()));
-        Ok(())
-    }
-
-    fn set_len(&mut self, len: u64) -> Result<(), Error> {
-        self.check_fail()?;
-        self.resize(len);
-        self.ops.push(Op::SetLen(len));
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<(), Error> {
-        self.check_fail()?;
-        self.ops.push(Op::Flush);
-        Ok(())
-    }
-}
 
 /// A raw source of `len` bytes, zero except for the given pieces; it notes the longest read.
 struct Raw {
@@ -1062,91 +951,21 @@ fn a_child_metadata_table_holds_at_most_2047_entries() {
     }
 }
 
-/// How much of one unflushed operation survives a cut.
-#[derive(Clone, Copy)]
-enum Kept {
-    No,
-    All,
-    FirstSector,
-    AllButFirstSector,
+fn chained<'a>(disk: &'a Disk, parent: &'a Disk) -> Image<&'a Disk> {
+    let options = OpenOptions::new().with_log_replay(true);
+    Image::open_chain(disk, &options, &mut Only(parent)).unwrap()
 }
 
-fn apply(disk: &mut Disk, op: &Op, kept: Kept, sector: usize) {
-    match (op, kept) {
-        (_, Kept::No) | (Op::Flush, _) => {}
-        (Op::SetLen(len), _) => disk.resize(*len),
-        (Op::Write(at, bytes), Kept::All) => disk.put(*at, bytes),
-        (Op::Write(at, bytes), Kept::FirstSector) => {
-            disk.put(*at, &bytes[..sector.min(bytes.len())]);
-        }
-        (Op::Write(at, bytes), Kept::AllButFirstSector) => {
-            if bytes.len() > sector {
-                disk.put(at + sector as u64, &bytes[sector..]);
-            }
-        }
-    }
-}
-
-/// Every cut point of `ops`: after each, the flushed operations are there and any part of each
-/// unflushed one. Exhaustive while the combinations are few, else a fixed pseudo-random sample.
-/// Returns how many states were judged to open and how many not.
-fn cut_everywhere(ops: &[Op], sector: usize, judge: &mut dyn FnMut(&Disk) -> bool) -> (u32, u32) {
-    const ALL: [Kept; 4] = [
-        Kept::No,
-        Kept::All,
-        Kept::FirstSector,
-        Kept::AllButFirstSector,
-    ];
-    const EXHAUSTIVE: u64 = 4096;
-    let (mut opened, mut refused) = (0, 0);
-    let mut random = 0x9E37_79B9_7F4A_7C15u64;
-    let mut stable = Disk::default();
-    let mut flushed = 0;
-    for cut in 0..=ops.len() {
-        if cut > 0 && matches!(ops[cut - 1], Op::Flush) {
-            for op in &ops[flushed..cut] {
-                apply(&mut stable, op, Kept::All, sector);
-            }
-            flushed = cut;
-        }
-        let pending = &ops[flushed..cut];
-        let choices: Vec<u64> = pending
-            .iter()
-            .map(|op| match op {
-                Op::Write(_, b) if b.len() > sector => 4,
-                _ => 2,
-            })
-            .collect();
-        let total = choices
-            .iter()
-            .try_fold(1u64, |n, &c| n.checked_mul(c).filter(|&n| n <= EXHAUSTIVE));
-        for state in 0..total.unwrap_or(EXHAUSTIVE) {
-            let mut disk = stable.clone();
-            let mut rest = state;
-            for (op, &n) in pending.iter().zip(&choices) {
-                let pick = if total.is_some() {
-                    let pick = rest % n;
-                    rest /= n;
-                    pick
-                } else if state < 2 {
-                    state
-                } else {
-                    random ^= random << 13;
-                    random ^= random >> 7;
-                    random ^= random << 17;
-                    // Mostly kept, so that states close to complete come up.
-                    if random % 8 < 5 { 1 } else { (random >> 8) % n }
-                };
-                apply(&mut disk, op, ALL[pick as usize], sector);
-            }
-            if judge(&disk) {
-                opened += 1;
-            } else {
-                refused += 1;
-            }
-        }
-    }
-    (opened, refused)
+/// The sample image under other GUIDs.
+fn imported_as(tag: u8) -> Disk {
+    let mut disk = Disk::default();
+    let identity = NewIdentity {
+        file_write_guid: guid(tag),
+        data_write_guid: guid(tag + 1),
+        virtual_disk_id: guid(tag + 2),
+    };
+    import(&mut disk, &sample_raw(), &identity, &small()).unwrap();
+    disk
 }
 
 /// Everything a reader can see of an image, or `None` when it does not open. A state that opens and
@@ -1173,7 +992,8 @@ fn seen(disk: &Disk, parent: Option<&Disk>) -> Option<(Vec<Guid>, u64, u32, Vec<
 
 fn check_cuts(done: &Disk, parent: Option<&Disk>, sector: usize) {
     let complete = seen(done, parent).unwrap();
-    let (opened, refused) = cut_everywhere(&done.ops, sector, &mut |disk| {
+    let empty = Disk::default();
+    let (opened, refused) = cut_everywhere(&empty, &done.ops, sector, 4096, &mut |disk, _| {
         seen(disk, parent).is_some_and(|got| {
             assert!(got == complete, "a cut state opens and differs");
             true
@@ -1221,17 +1041,629 @@ fn a_new_block_of_an_import_is_described_by_the_bat() {
 #[ignore = "vhdx.write.cli: built; tested in vhdkit-cli/tests/import_child.rs"]
 fn the_cli_never_overwrites_an_input() {}
 
-#[test]
-#[ignore = "vhdx.write.session: not built"]
-fn headers_change_before_anything_else() {}
+fn session_ids() -> SessionIdentity {
+    ids_from(0x31)
+}
+
+fn ids_from(n: u8) -> SessionIdentity {
+    SessionIdentity {
+        file_write_guid: guid(n),
+        data_write_guid: guid(n + 1),
+        log_guid: guid(n + 2),
+    }
+}
+
+/// An open of a file that an earlier session may have written: GUIDs of its own.
+fn later_ids() -> SessionIdentity {
+    ids_from(0x61)
+}
+
+fn session(disk: &Shared) -> Result<Session<Shared>, Error> {
+    Session::open(disk.clone(), &session_ids(), &SessionOptions::new())
+}
+
+fn child_session<'a>(
+    disk: &Shared,
+    parent: &'a Disk,
+    paths: Option<&ParentPaths<'_>>,
+) -> Result<Session<Shared, &'a Disk>, Error> {
+    Session::open_child(
+        disk.clone(),
+        open(parent),
+        &session_ids(),
+        paths,
+        &SessionOptions::new(),
+    )
+}
+
+fn header_at(disk: &Disk, at: u64) -> Header {
+    Header::parse(&disk.bytes(at, 4096).try_into().unwrap()).unwrap()
+}
+
+/// `w64` for a write of 4 KB at 64 KB, `f` for a flush, `s` for a length change.
+fn shape(ops: &[Op]) -> Vec<String> {
+    ops.iter()
+        .map(|op| match op {
+            Op::Write(at, bytes) => format!("w{}+{}", at / 1024, bytes.len() / 1024),
+            Op::SetLen(len) => format!("s{}", len / 1024),
+            Op::Flush => "f".to_string(),
+        })
+        .collect()
+}
+
+/// New paths, long enough that the locator item grows.
+fn moved() -> ParentPaths<'static> {
+    ParentPaths {
+        relative: Some(
+            r"..\a-longer-directory-name\and-another-one\and-one-more-to-be-sure-it-grows\base.vhdx",
+        ),
+        volume: None,
+        absolute_win32: Some(
+            r"\\?\e:\a-longer-directory-name\and-another-one\and-one-more-to-be-sure-it-grows\base.vhdx",
+        ),
+    }
+}
+
+fn paths_of(image: &Image<&Disk>) -> (Option<String>, Option<String>, Option<String>) {
+    let parent = image.parent_locator().unwrap().vhdx().unwrap();
+    (
+        parent.relative_path,
+        parent.volume_path,
+        parent.absolute_win32_path,
+    )
+}
 
 #[test]
-#[ignore = "vhdx.write.log: not built"]
-fn metadata_changes_go_through_the_log() {}
+fn headers_change_before_anything_else() {
+    let base = imported(&sample_raw(), &small());
+    let disk = Shared::new(base.fresh());
+    let session = session(&disk).unwrap();
+    let opened = disk.disk();
+
+    // The slot that is not current (header 2 is) is written first; each write is flushed.
+    assert_eq!(shape(&opened.ops), ["w64+4", "f", "w128+4", "f"]);
+    for (at, sequence) in [(64 * 1024, 3), (128 * 1024, 4)] {
+        let h = header_at(&opened, at);
+        assert_eq!(h.sequence_number, sequence);
+        assert_eq!(h.file_write_guid, session_ids().file_write_guid);
+        // Nothing a reader sees has changed, and no log is in use.
+        assert_eq!(h.data_write_guid, ids().data_write_guid);
+        assert_eq!(h.log_guid, Guid::ZERO);
+        assert_eq!((h.log_offset, u64::from(h.log_length)), (MB, MB));
+    }
+    assert_eq!(session.header(), &header_at(&opened, 128 * 1024));
+    assert_eq!(session.virtual_size(), 4 * MB + 1536);
+    assert_eq!(u64::from(session.block_size()), MB);
+    assert_eq!(session.logical_sector_size(), 512);
+    let mut got = vec![0xEE; session.virtual_size() as usize];
+    session.read_at(0, &mut got).unwrap();
+    assert!(got == sample_raw().model());
+
+    // Closing a session that used no log only flushes.
+    let disk = session.close().unwrap().disk();
+    assert_eq!(shape(&disk.ops[4..]), ["f"]);
+    validate(&open(&disk));
+
+    // The current header is the one that is written over last, whichever slot it is in.
+    let mut swapped = base.fresh();
+    let (one, two) = (
+        swapped.bytes(64 * 1024, 4096),
+        swapped.bytes(128 * 1024, 4096),
+    );
+    swapped.put(64 * 1024, &two);
+    swapped.put(128 * 1024, &one);
+    let disk = Shared::new(swapped);
+    drop(self::session(&disk).unwrap());
+    assert_eq!(shape(&disk.disk().ops), ["w128+4", "f", "w64+4", "f"]);
+}
 
 #[test]
-#[ignore = "vhdx.write.replay: not built"]
-fn a_pending_log_is_applied_before_writing() {}
+fn a_writable_open_that_is_refused_writes_nothing() {
+    let base = imported(&sample_raw(), &small());
+    let child = child_of(&base);
+    let options = SessionOptions::new();
+    let refused = |disk: &Disk, identity: SessionIdentity, options: &SessionOptions| {
+        let disk = Shared::new(disk.fresh());
+        let error = Session::open(disk.clone(), &identity, options)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(disk.disk().ops.is_empty(), "{error}");
+        error
+    };
+    let good = session_ids();
+    for (identity, error) in [
+        (
+            SessionIdentity {
+                file_write_guid: Guid::ZERO,
+                ..good
+            },
+            "zero GUID",
+        ),
+        (
+            SessionIdentity {
+                data_write_guid: Guid::ZERO,
+                ..good
+            },
+            "zero GUID",
+        ),
+        (
+            SessionIdentity {
+                log_guid: Guid::ZERO,
+                ..good
+            },
+            "zero GUID",
+        ),
+        (
+            SessionIdentity {
+                file_write_guid: ids().file_write_guid,
+                ..good
+            },
+            "new GUID equals the one it replaces",
+        ),
+        (
+            SessionIdentity {
+                data_write_guid: ids().data_write_guid,
+                ..good
+            },
+            "new GUID equals the one it replaces",
+        ),
+    ] {
+        assert_eq!(refused(&base, identity, &options), Error::Invalid(error));
+    }
+    assert_eq!(
+        refused(&child, good, &options),
+        Error::Invalid("differencing image needs its parent")
+    );
+
+    // Two blocks at one offset: an in-place write would damage the other, so the open refuses
+    // what a read would take.
+    let mut shared_block = base.fresh();
+    let bat = region::read(&base)
+        .unwrap()
+        .table
+        .resolve(None)
+        .unwrap()
+        .bat;
+    let first = base.bytes(bat.offset + 8, 8);
+    shared_block.put(bat.offset + 3 * 8, &first);
+    assert_eq!(content(&open(&shared_block)).len(), 4 * MB as usize + 1536);
+    assert_eq!(
+        refused(&shared_block, good, &options),
+        Error::Invalid("BAT blocks overlap or share an offset")
+    );
+    assert_eq!(
+        refused(&base, good, &options.with_bat_limits(4, 100)),
+        Error::Limit("BAT entries scanned")
+    );
+
+    // A header sequence number with no room left.
+    let mut last = base.fresh();
+    let mut header = last.bytes(128 * 1024, 4096);
+    header[8..16].copy_from_slice(&(u64::MAX - 3).to_le_bytes());
+    header[4..8].fill(0);
+    let crc = checksum(&header);
+    header[4..8].copy_from_slice(&crc.to_le_bytes());
+    last.put(128 * 1024, &header);
+    assert_eq!(
+        refused(&last, good, &options),
+        Error::Limit("header sequence number")
+    );
+}
+
+#[test]
+fn a_child_is_opened_writably_only_over_its_parent() {
+    let parent = imported(&sample_raw(), &small());
+    let child = child_of(&parent);
+    let options = SessionOptions::new();
+    let refused = |parent: &Disk, identity: SessionIdentity, options: &SessionOptions| {
+        let disk = Shared::new(child.fresh());
+        let parent = open(parent);
+        let error = Session::open_child(disk.clone(), parent, &identity, None, options)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(disk.disk().ops.is_empty(), "{error}");
+        error
+    };
+    let good = session_ids();
+    assert_eq!(
+        refused(&imported_as(0x41), good, &options),
+        Error::Invalid("parent DataWriteGuid does not match the linkage")
+    );
+    assert_eq!(
+        refused(
+            &parent,
+            SessionIdentity {
+                file_write_guid: ids().file_write_guid,
+                ..good
+            },
+            &options
+        ),
+        Error::Invalid("child FileWriteGuid equals an ancestor's")
+    );
+    assert_eq!(
+        refused(
+            &parent,
+            SessionIdentity {
+                data_write_guid: ids().data_write_guid,
+                ..good
+            },
+            &options
+        ),
+        Error::Invalid("child DataWriteGuid equals the parent's")
+    );
+    let shallow = options.with_open_options(OpenOptions::new().with_max_chain_depth(1));
+    assert_eq!(
+        refused(&parent, good, &shallow),
+        Error::Limit("parent chain depth")
+    );
+    // A dynamic image is not a child.
+    let disk = Shared::new(parent.fresh());
+    assert_eq!(
+        child_session(&disk, &parent, None).map(|_| ()),
+        Err(Error::Invalid("image is not differencing"))
+    );
+    assert!(disk.disk().ops.is_empty());
+
+    // Over its parent it reads as the parent does, through the session too.
+    let disk = Shared::new(child.fresh());
+    let session = child_session(&disk, &parent, None).unwrap();
+    let mut got = vec![0xEE; session.virtual_size() as usize];
+    session.read_at(0, &mut got).unwrap();
+    assert!(got == sample_raw().model());
+    assert_eq!(shape(&disk.disk().ops), ["w64+4", "f", "w128+4", "f"]);
+
+    // A child larger than its parent reads as zeros where the parent ends (as `Image` does).
+    let mut small_parent = ImageBuilder::new(MB, MB as u32, 512);
+    small_parent.present_block(0, |_| 0x77);
+    let linkage = braced(small_parent.data_write);
+    let mut larger = ImageBuilder::new(2 * MB, MB as u32, 512).differencing(common::locator(&[
+        ("parent_linkage", &linkage),
+        ("relative_path", r".\p.vhdx"),
+    ]));
+    larger.file_write = guid(0x5B);
+    let small_parent = Disk::from_bytes(&small_parent.build());
+    let disk = Shared::new(Disk::from_bytes(&larger.build()));
+    let session = child_session(&disk, &small_parent, None).unwrap();
+    let mut got = vec![0xEE; 2 * MB as usize];
+    session.read_at(0, &mut got).unwrap();
+    assert!(got[..MB as usize].iter().all(|&b| b == 0x77));
+    assert!(got[MB as usize..].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn metadata_changes_go_through_the_log() {
+    let parent = imported(&sample_raw(), &small());
+    let child = child_of(&parent);
+    let (table, _, region) = metadata_of(&child);
+    let old = *table.system_item(&Guid::ITEM_PARENT_LOCATOR).unwrap();
+
+    // The paths it has already: nothing but the headers is written.
+    let disk = Shared::new(child.fresh());
+    drop(child_session(&disk, &parent, Some(&paths())).unwrap());
+    assert_eq!(disk.disk().ops.len(), 4);
+
+    let disk = Shared::new(child.fresh());
+    let session = child_session(&disk, &parent, Some(&moved())).unwrap();
+    let opened = disk.disk();
+    // The locator's table entry and the item, one sector each, through an entry of three.
+    let table_sector = format!("w{}+4", region / 1024);
+    let item_sector = format!("w{}+4", (region + u64::from(old.offset)) / 1024);
+    assert_eq!(
+        shape(&opened.ops[4..]),
+        [
+            // An empty entry, stable before either header names the log.
+            "w1024+4",
+            "f",
+            "w64+4",
+            "f",
+            "w128+4",
+            "f",
+            // The entry with the changes, stable before they are applied; applied, stable.
+            "w1028+12",
+            "f",
+            &table_sector,
+            &item_sector,
+            "f",
+        ]
+    );
+    let header = header_at(&opened, 128 * 1024);
+    assert_eq!(header.log_guid, session_ids().log_guid);
+    // Parent paths are not something a reader of the disk sees.
+    assert_eq!(header.data_write_guid, child_ids().data_write_guid);
+    assert_eq!(
+        session
+            .parent_locator()
+            .unwrap()
+            .vhdx()
+            .unwrap()
+            .relative_path
+            .as_deref(),
+        moved().relative
+    );
+
+    // Closing flushes and empties the log in both headers.
+    let disk = session.close().unwrap().disk();
+    assert_eq!(
+        shape(&disk.ops[opened.ops.len()..]),
+        ["f", "w64+4", "f", "w128+4", "f"]
+    );
+    for at in [64 * 1024, 128 * 1024] {
+        assert_eq!(header_at(&disk, at).log_guid, Guid::ZERO);
+    }
+    let image = chained(&disk, &parent);
+    validate(&image);
+    assert!(!image.log_replayed());
+    assert_eq!(
+        paths_of(&image),
+        (
+            moved().relative.map(String::from),
+            None,
+            moved().absolute_win32.map(String::from)
+        )
+    );
+    let linkage = image.parent_locator().unwrap().get("parent_linkage");
+    assert_eq!(
+        linkage,
+        Some(braced(ids().data_write_guid).to_lowercase()).as_deref()
+    );
+    assert!(content(&image) == sample_raw().model());
+
+    // A second session over the same log, back to shorter paths.
+    let disk = Shared::new(disk.fresh());
+    Session::open_child(
+        disk.clone(),
+        open(&parent),
+        &later_ids(),
+        Some(&paths()),
+        &SessionOptions::new(),
+    )
+    .unwrap()
+    .close()
+    .unwrap();
+    let disk = disk.disk();
+    assert_eq!(
+        paths_of(&chained(&disk, &parent)),
+        paths_of(&chained(&child, &parent))
+    );
+}
+
+#[test]
+fn a_locator_that_outgrows_its_place_moves_to_free_space() {
+    let parent = imported(&sample_raw(), &small());
+    let mut child = child_of(&parent);
+    let (table, _, _) = metadata_of(&child);
+    let old = *table.system_item(&Guid::ITEM_PARENT_LOCATOR).unwrap();
+    // An item right after the locator.
+    let after = old.offset + old.length;
+    add_item(&mut child, guid(0x55), 0, after, &[0x66; 100]);
+
+    let disk = Shared::new(child.fresh());
+    child_session(&disk, &parent, Some(&moved()))
+        .unwrap()
+        .close()
+        .unwrap();
+    let disk = disk.disk();
+    let (table, _, region) = metadata_of(&disk);
+    let new = *table.system_item(&Guid::ITEM_PARENT_LOCATOR).unwrap();
+    assert!(new.length > old.length);
+    assert_eq!(new.offset, after + 100);
+    assert_eq!(disk.bytes(region + u64::from(after), 100), [0x66; 100]);
+    assert_eq!(
+        paths_of(&chained(&disk, &parent)).0.as_deref(),
+        moved().relative
+    );
+}
+
+/// An image whose log is pending: a Windows layout whose log overwrites 4 KB of a present block
+/// and zeros the 60 KB after.
+fn pending() -> Disk {
+    let mut b = ImageBuilder::new(4 * MB, MB as u32, 512).windows_layout();
+    let block = b.present_block(0, |_| 1) * MB;
+    b.log_guid = guid(0x7E);
+    let log = windows_log(guid(0x7E), WIN_SEQ, block, &[0xAB; 4096]);
+    Disk::from_bytes(&b.with_windows_log(log).build())
+}
+
+fn replayed(disk: &Disk) -> Image<&Disk> {
+    Image::open(disk, &OpenOptions::new().with_log_replay(true)).unwrap()
+}
+
+#[test]
+fn a_pending_log_is_applied_before_writing() {
+    let base = pending();
+    let want = content(&replayed(&base));
+    assert_eq!(want[0], 0xAB);
+    assert!(Image::open(&base, &OpenOptions::new()).is_err());
+
+    let disk = Shared::new(base.fresh());
+    let session = session(&disk).unwrap();
+    let opened = disk.disk();
+    let shape = shape(&opened.ops);
+    // Headers with the log still named, the writes and a flush, and only then no log.
+    let (head, rest) = shape.split_at(4);
+    assert_eq!(head, ["w64+4", "f", "w128+4", "f"]);
+    let (applied, left) = rest.split_at(rest.len() - 4);
+    assert_eq!(left, ["w64+4", "f", "w128+4", "f"]);
+    assert_eq!(applied.last().unwrap(), "f");
+    assert!(applied.len() > 1);
+    let Op::Write(_, first) = &opened.ops[0] else {
+        panic!("header")
+    };
+    let first = Header::parse(first.as_slice().try_into().unwrap()).unwrap();
+    assert_eq!(first.log_guid, guid(0x7E));
+    assert_eq!(first.file_write_guid, session_ids().file_write_guid);
+
+    let mut got = vec![0; want.len()];
+    session.read_at(0, &mut got).unwrap();
+    assert!(got == want);
+    let disk = session.close().unwrap().disk();
+    let image = open(&disk);
+    assert!(!image.log_replayed());
+    assert!(content(&image) == want);
+
+    // A log that writes over the headers, or over itself, is refused before anything is written.
+    for (target, error) in [
+        (64 * 1024, "log writes over the headers"),
+        (MB + 8192, "log writes over itself"),
+    ] {
+        let mut b = ImageBuilder::new(4 * MB, MB as u32, 512).windows_layout();
+        b.log_guid = guid(0x7E);
+        let log = windows_log(guid(0x7E), WIN_SEQ, target, &[0xAB; 4096]);
+        let disk = Shared::new(Disk::from_bytes(&b.with_windows_log(log).build()));
+        assert_eq!(self::session(&disk).map(|_| ()), Err(Error::Invalid(error)));
+        assert!(disk.disk().ops.is_empty());
+    }
+}
+
+/// Cut every step of a writable open of `base`, and of the open after each cut that `judge`
+/// passed: `look` must find the old or the new state, and say which.
+fn cut_opens(
+    base: &Disk,
+    ops: &[Op],
+    writable: &dyn Fn(&Shared) -> Result<(), Error>,
+    look: &dyn Fn(&Disk) -> bool,
+) {
+    let mut states = Vec::new();
+    let mut n = 0u32;
+    let (new, old) = cut_everywhere(base, ops, 512, 64, &mut |state, _| {
+        n += 1;
+        if n % 23 == 0 {
+            states.push(state.fresh());
+        }
+        look(state)
+    });
+    assert!(new > 0);
+    let _ = old;
+    assert!(states.len() > 5);
+    for state in states {
+        let was = look(&state);
+        let disk = Shared::new(state.fresh());
+        writable(&disk).unwrap();
+        let after = disk.disk();
+        cut_everywhere(&state, &after.ops, 4096, 8, &mut |twice, _| {
+            let now = look(twice);
+            // What had been done stays done.
+            assert!(now || !was, "an update was lost");
+            true
+        });
+    }
+}
+
+#[test]
+fn every_cut_of_a_replay_and_of_the_session_after_it_keeps_the_log_updates() {
+    let base = pending();
+    let want = content(&replayed(&base));
+    let disk = Shared::new(base.fresh());
+    session(&disk).unwrap().close().unwrap();
+    let ops = disk.disk().ops;
+    let look = |state: &Disk| {
+        let image = replayed(state);
+        validate(&image);
+        assert!(content(&image) == want, "the log's updates");
+        true
+    };
+    let writable = |disk: &Shared| {
+        Session::open(disk.clone(), &later_ids(), &SessionOptions::new())?
+            .close()
+            .map(|_| ())
+    };
+    cut_opens(&base, &ops, &writable, &look);
+}
+
+#[test]
+fn every_cut_of_a_locator_update_keeps_the_old_paths_or_the_new() {
+    let parent = imported(&sample_raw(), &small());
+    let mut child = child_of(&parent);
+    // An item after the locator, so that the update moves it and changes two places.
+    let (table, _, _) = metadata_of(&child);
+    let old = *table.system_item(&Guid::ITEM_PARENT_LOCATOR).unwrap();
+    add_item(
+        &mut child,
+        guid(0x55),
+        0,
+        old.offset + old.length,
+        &[0x66; 100],
+    );
+    let old_paths = paths_of(&chained(&child, &parent));
+    let new_paths = (
+        moved().relative.map(String::from),
+        None,
+        moved().absolute_win32.map(String::from),
+    );
+
+    let writable = |disk: &Shared| {
+        Session::open_child(
+            disk.clone(),
+            open(&parent),
+            &later_ids(),
+            Some(&moved()),
+            &SessionOptions::new(),
+        )?
+        .close()
+        .map(|_| ())
+    };
+    let disk = Shared::new(child.fresh());
+    child_session(&disk, &parent, Some(&moved()))
+        .unwrap()
+        .close()
+        .unwrap();
+    let look = |state: &Disk| {
+        let options = OpenOptions::new().with_log_replay(true);
+        let image = Image::open_chain(state, &options, &mut Only(&parent)).unwrap();
+        validate(&image);
+        assert!(content(&image) == sample_raw().model());
+        let got = paths_of(&image);
+        assert!(got == old_paths || got == new_paths, "{got:?}");
+        got == new_paths
+    };
+    cut_opens(&child, &disk.disk().ops, &writable, &look);
+}
+
+#[test]
+fn a_store_failure_during_a_writable_open_leaves_old_or_new() {
+    let parent = imported(&sample_raw(), &small());
+    let child = child_of(&parent);
+    let old_paths = paths_of(&chained(&child, &parent));
+    let total = {
+        let disk = Shared::new(child.fresh());
+        child_session(&disk, &parent, Some(&moved()))
+            .unwrap()
+            .close()
+            .unwrap();
+        disk.disk().ops.len()
+    };
+    for fail in 0..total {
+        let disk = Shared::new(Disk {
+            fail_at: Some(fail),
+            ..child.fresh()
+        });
+        let result = child_session(&disk, &parent, Some(&moved())).and_then(Session::close);
+        assert_eq!(result.map(|_| ()), Err(Error::Source), "operation {fail}");
+        let left = disk.disk();
+        assert_eq!(left.ops.len(), fail, "nothing follows the failure");
+        let image = chained(&left, &parent);
+        assert!(content(&image) == sample_raw().model());
+        let got = paths_of(&image);
+        assert!(got == old_paths || got.0.as_deref() == moved().relative);
+        // And the next open finishes the job.
+        let disk = Shared::new(left.fresh());
+        Session::open_child(
+            disk.clone(),
+            open(&parent),
+            &later_ids(),
+            Some(&moved()),
+            &SessionOptions::new(),
+        )
+        .unwrap()
+        .close()
+        .unwrap();
+        let disk = disk.disk();
+        assert_eq!(
+            paths_of(&chained(&disk, &parent)).0.as_deref(),
+            moved().relative
+        );
+    }
+}
 
 #[test]
 #[ignore = "vhdx.write.alloc: not built"]

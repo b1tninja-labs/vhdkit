@@ -950,6 +950,118 @@ fn a_child_of_a_parent_with_a_pending_log_is_refused() {
     assert!(child.ops.is_empty());
 }
 
+#[test]
+fn locator_paths_use_backslashes() {
+    // 2.6.2.6.3 names `\` as the separator, and Windows does not normalise a `\\?\` path.
+    let parent_disk = imported(&sample_raw(), &small());
+    let parent = open(&parent_disk);
+    for bad in [
+        ParentPaths {
+            volume: Some(r"\\?\Volume{26A21BDA-A627-11D7-9931-806E6F6E6963}/vm/base.vhdx"),
+            ..paths()
+        },
+        ParentPaths {
+            absolute_win32: Some(r"\\?\d:/vm/base.vhdx"),
+            ..paths()
+        },
+    ] {
+        let mut out = Disk::default();
+        let result = create_child(&mut out, &parent, &child_ids(), &bad, &ChildOptions::new());
+        assert!(matches!(result, Err(Error::Invalid(_))), "{bad:?}");
+        assert!(out.ops.is_empty());
+    }
+}
+
+#[test]
+fn a_childs_own_items_carry_the_flags_of_the_specification() {
+    // 2.6.2: File Parameters and the Parent Locator are required file metadata; the other four are
+    // required virtual-disk metadata. A fixed parent's LeaveBlockAllocated is not the child's.
+    let parent = imported(&sample_raw(), &small().with_fixed(true));
+    let child = child_of(&parent);
+    let (table, _, region) = metadata_of(&child);
+    assert_eq!(table.entries().len(), 6);
+    for e in table.entries() {
+        let of_file =
+            e.item_id == Guid::ITEM_FILE_PARAMETERS || e.item_id == Guid::ITEM_PARENT_LOCATOR;
+        assert_eq!(
+            (e.is_user, e.is_virtual_disk, e.is_required),
+            (false, !of_file, true),
+            "{:?}",
+            e.item_id
+        );
+    }
+    let fp = table.system_item(&Guid::ITEM_FILE_PARAMETERS).unwrap();
+    // BlockSize, then the flags word with only HasParent (bit 1).
+    let mut want = DEFAULT_CHILD_BLOCK_SIZE.to_le_bytes().to_vec();
+    want.extend_from_slice(&2u32.to_le_bytes());
+    assert_eq!(child.bytes(region + u64::from(fp.offset), 8), want);
+    // The creator text of the identifier (2.2.1), UTF-16.
+    let creator: Vec<u8> = "vhdkit\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert_eq!(child.bytes(8, creator.len()), creator);
+}
+
+#[test]
+fn a_childs_bat_is_sized_for_its_sector_bitmaps() {
+    // 31 chunks of 4,096 blocks and one block more: the 127,008 entries of the dynamic parent fit
+    // 1 MiB of BAT, the 32 * 4,097 = 131,104 of a differencing image do not (2.5).
+    let mut parent = Disk::default();
+    create(&mut parent, (31 * 4096 + 1) * MB, &ids(), &small()).unwrap();
+    let mut child = Disk::default();
+    create_child(
+        &mut child,
+        &open(&parent),
+        &child_ids(),
+        &paths(),
+        &ChildOptions::new().with_block_size(MB as u32),
+    )
+    .unwrap();
+    let bat = |disk: &Disk| region::read(disk).unwrap().table.resolve(None).unwrap().bat;
+    assert_eq!(bat(&parent).length, MB);
+    assert_eq!(bat(&child).length, 2 * MB);
+    Image::open_chain(&child, &OpenOptions::new(), &mut Only(&parent)).unwrap();
+}
+
+/// Give a created image's metadata table `total` entries by adding empty virtual-disk items.
+fn fill_table(disk: &mut Disk, total: u16) {
+    let (table, _, region) = metadata_of(disk);
+    for i in table.entries().len() as u16..total {
+        let mut entry = [0u8; 32];
+        entry[..2].copy_from_slice(&i.to_le_bytes());
+        entry[15] = 0xF0;
+        // IsVirtualDisk.
+        entry[24] = 2;
+        disk.put(region + 32 + 32 * u64::from(i), &entry);
+    }
+    disk.put(region + 10, &total.to_le_bytes());
+}
+
+#[test]
+fn a_child_metadata_table_holds_at_most_2047_entries() {
+    // A child has one entry more than a parent whose items are all copied: the locator.
+    for (entries, fits) in [(2046, true), (2047, false)] {
+        let mut parent = imported(&sample_raw(), &small());
+        fill_table(&mut parent, entries);
+        let mut child = Disk::default();
+        let result = create_child(
+            &mut child,
+            &open(&parent),
+            &child_ids(),
+            &paths(),
+            &ChildOptions::new(),
+        );
+        if fits {
+            result.unwrap();
+            assert_eq!(metadata_of(&child).0.entries().len(), 2047);
+        } else {
+            assert_eq!(result, Err(Error::Limit("metadata table entries")));
+            assert!(child.ops.is_empty());
+        }
+    }
+}
+
 /// How much of one unflushed operation survives a cut.
 #[derive(Clone, Copy)]
 enum Kept {

@@ -41,8 +41,10 @@ reading its licence and saying why; there is none today.
    stays until the owner decides to publish.
 2. **The legacy VHD specification is not in the corpus.** Write no `vhd.*` row's detail from memory; it is blocked on
    the document being supplied and read.
-3. **Read-only.** The reader never writes an image, never rewrites a header or a parent path, and replays the log only
-   in memory, on request.
+3. **The reader is read-only.** It never writes an image, never rewrites a header or a parent path, and replays the log
+   only in memory, on request. Writing exists only behind the `write` feature (owner's go on 2027-01-01, `ROADMAP.md`
+   D10), follows `docs/writer-plan.md`, and goes only through the caller's `ByteStore`; parents are never written, and
+   the core still does no I/O. Without the feature nothing in the crate can write.
 4. **Check before allocating.** No length, count or offset from the file sizes an allocation or a loop before it is
    checked against the file and a cap (`PLAN.md`, hostile-input stance).
 5. **The matrix and the code agree.** `ROADMAP.md` rows are `Status | Obligation | Anchor | Test` (the Rust grammar

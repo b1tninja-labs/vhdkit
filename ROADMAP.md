@@ -28,7 +28,7 @@ byte order (R7), which the specification still does not state and which real ima
 | M3 | Log found and replayed in memory | `vhdx.log.*` |
 | M4 | Differencing images and the parent chain | `vhdx.diff.*`, `vhdx.parent.*` |
 | M5 | A consumer reads a hive from a real image (done once by hand, no test yet); VHD decided out by D2 | `vhdx.consumer`, `vhd.*` |
-| M6 | A VHDX writer: create, import, child (planned, not started: D10) | `vhdx.write.store`, `.create`, `.import`, `.child`, `.cli` |
+| M6 | A VHDX writer: create, import, child (D10) | `vhdx.write.store`, `.create`, `.import`, `.child`, `.cli` |
 | M7 | Writing into an image through the log | `vhdx.write.session`, `.log`, `.replay`, `.alloc`, `.bitmap` |
 | M8 | Crash safety and Windows acceptance | `vhdx.write.crash`, `.windows` |
 
@@ -152,5 +152,5 @@ A section number appears in an Anchor only after it was read; "unread" or "not f
   owner may still change it.
 - **D9, GUID byte order. Closed 2026-12-03.** [MS-VHDX] does not state it (R7); the crate uses the [MS-DTYP] packet
   representation, confirmed on the region GUIDs of seven real VHDX files (`docs/sources.md`, "Real-image check").
-- **D10, a writer. Planned 2027-01-01 at the owner's request; not yet a go to build.** The plan, its phases, the
+- **D10, a writer. Planned 2027-01-01; the owner gave the go for phases 0 and 1 (rows of M6) the same day.** The plan, its phases, the
   open choices W1 to W4 and the change to the read-only rule it needs are in `docs/writer-plan.md`.

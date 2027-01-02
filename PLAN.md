@@ -81,8 +81,9 @@ Written before the crate. The built API is not a `Need`-based state machine: the
 
 ## Non-goals
 
-- **Writing**, creating, merging, compacting or converting an image. Read-only, including the header updates the
-  specification requires of a writer (sections 2.2.2.1): this reader never rewrites a header.
+- **Writing, as first planned.** The reader is read-only, including the header updates the specification requires of a
+  writer (section 2.2.2.1). Since 2027-01-01 a separate writer is planned behind the `write` feature (`ROADMAP.md`
+  D10, `docs/writer-plan.md`); merging and compacting remain out.
 - **BitLocker or any encryption** inside the disk, and any decryption of the payload.
 - **VHD Set (`.vhds`)** and shared-disk protocols: the corpus holds [MS-RSVD], a remote protocol, and mentions of the
   term elsewhere, but **no file-format text for `.vhds` was read**, so it is out until one is.

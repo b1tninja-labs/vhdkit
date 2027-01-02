@@ -1,7 +1,7 @@
 # Plan: a VHDX writer (ROADMAP D10)
 
-Written 2027-01-01 at the owner's request ("Plan the writer"). **Nothing here is built.** Building starts on the
-owner's go; until then `AGENTS.md` invariant 3 and the read-only wording stand. Section numbers are [MS-VHDX] and were
+Written 2027-01-01 at the owner's request ("Plan the writer"). The owner gave the go for phases 0 and 1 the same day
+("Build phases 0 and 1"); later phases wait for another. Section numbers are [MS-VHDX] and were
 read from the extracted text on this date.
 
 ## Why

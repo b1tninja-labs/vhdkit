@@ -6,6 +6,9 @@
   fixed image, import a raw disk, and create an empty differencing child of a parent. Only an empty store is written;
   there is no writing into an existing image. Created images have been read back by this crate's reader only: **Windows
   has not opened them**. Without the feature the API does not change.
+- `vhdkit-cli`: new `import` (a raw disk file into a new VHDX) and `child` (an empty differencing child of a parent)
+  commands. The output is published only when complete and never over an input or an existing VHDX file. The CLI now
+  needs the library's `write` feature and depends on `getrandom` for the new GUIDs.
 - `vhdkit`: a parent locator string outside its item is reported with the same `Error::Invalid` text on 32-bit and
   64-bit targets.
 - `vhdkit-cli`: `inspect`, `blocks` and `read` refuse a standard output or standard error redirected onto an input

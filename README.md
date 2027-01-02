@@ -11,7 +11,8 @@ rewrites a header or a parent path, and replays the log only in memory, on reque
 The off-by-default `write` feature adds `vhdkit::write`, which creates a new image in an empty `ByteStore` (the
 caller's `write_at`, `set_len` and `flush` on top of `ByteSource`): an empty dynamic or fixed image (`create`), a raw
 disk converted to VHDX (`import`) and an empty differencing child of a parent (`create_child`). The caller supplies
-every GUID and the parent paths. It does not write into an existing image, and `vhdkit-cli` has no command for it yet.
+every GUID and the parent paths. It does not write into an existing image. `vhdkit-cli import` and `vhdkit-cli child`
+use it.
 
 What it has been checked against: this crate's own reader, including cuts between flushes. **Windows has not opened a
 created image**, so do not rely on one until it has (`ROADMAP.md`, `vhdx.write.windows`). A child records its parent's
@@ -41,7 +42,7 @@ Built (`[ok]`):
 - a bounded inspection of one image for a caller that walks the chain itself (`vhdx.inspect`), and the separate
   `vhdkit-cli` front end over it, whose `inspect` command is this and whose `blocks` (allocation map) and `read`
   (extract virtual disk bytes) commands sit on the reader (`vhdx.cli`, `vhdx.cli.blocks`, `vhdx.cli.read`, see
-  `vhdkit-cli/README.md`).
+  `vhdkit-cli/README.md`). Its `import` and `child` commands make new images (`vhdx.write.cli`, not yet published).
 
 Closed on 2026-12-03: `vhdx.guid` (byte order confirmed on seven real images, `docs/sources.md`) and
 `vhdx.hostile.alloc` (counting-allocator proof in the separate `vhdkit-allocprobe` crate).

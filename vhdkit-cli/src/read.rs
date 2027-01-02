@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use vhdkit::disk::Extent;
 
-use crate::output::Sink;
+use crate::output::{Existing, Sink};
 use crate::{Failure, PROGRESS, args, chain};
 
 /// The default cap on `--length`.
@@ -61,7 +61,15 @@ pub fn run(args: &[String]) -> Result<Option<String>, Failure> {
             }
         }
     }
-    let mut sink = Sink::create(output, parsed.switch("--force"), &opened)?;
+    // A parent that was never opened may be the existing output.
+    let chain_open = !image.has_parent() || image.parent().is_some();
+    let existing = Existing {
+        inputs: &opened.inputs,
+        keep_vhdx: (!chain_open).then_some(
+            "the output is a VHDX file that may be a parent of this image; remove it first",
+        ),
+    };
+    let mut sink = Sink::create(output, parsed.switch("--force"), &existing)?;
     let mut buf = vec![0u8; CHUNK];
     let mut done = 0u64;
     while done < length {

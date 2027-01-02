@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::chain::Opened;
+use crate::chain::Inputs;
 use crate::input::is_device;
 use crate::{Failure, PARTIAL};
 
@@ -116,7 +116,7 @@ pub fn check_streams(path: &Path) -> Result<(), Failure> {
 }
 
 /// The words that may come first and are not paths.
-const COMMANDS: [&str; 3] = ["inspect", "blocks", "read"];
+const COMMANDS: [&str; 5] = ["inspect", "blocks", "read", "import", "child"];
 
 /// [`check_streams`] for every argument that names a regular file, before the command line is even
 /// understood: an error line appended to the image corrupts it as much as a report does. The
@@ -145,9 +145,17 @@ fn is_vhdx(file: &mut File) -> bool {
     std::io::Read::read_exact(file, &mut magic).is_ok() && &magic == b"vhdxfile"
 }
 
+/// What an existing output must not be, when `--force` asks to replace it.
+pub struct Existing<'a> {
+    /// The files this run has open.
+    pub inputs: &'a Inputs,
+    /// When set, no VHDX file is replaced, and this says why.
+    pub keep_vhdx: Option<&'static str>,
+}
+
 /// Refuse to replace an existing output that is one of the input files, compared by identity, or
 /// that may be a parent this run never opened.
-fn check_existing(path: &Path, opened: &Opened) -> Result<(), Failure> {
+fn check_existing(path: &Path, existing: &Existing<'_>) -> Result<(), Failure> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -166,24 +174,26 @@ fn check_existing(path: &Path, opened: &Opened) -> Result<(), Failure> {
         let meta = file
             .metadata()
             .map_err(|e| io("cannot examine the output", &e))?;
-        if opened.inputs.ids.contains(&(meta.dev(), meta.ino())) {
+        if existing.inputs.ids.contains(&(meta.dev(), meta.ino())) {
             return Err(Failure::usage("the output is one of the input files"));
         }
     }
-    let chain_open = !opened.image.has_parent() || opened.image.parent().is_some();
-    if !chain_open && is_vhdx(&mut file) {
-        return Err(Failure::usage(
-            "the output is a VHDX file that may be a parent of this image; remove it first",
-        ));
+    // Only Unix reads the identities.
+    #[cfg(not(unix))]
+    let _ = existing.inputs;
+    if let Some(why) = existing.keep_vhdx {
+        if is_vhdx(&mut file) {
+            return Err(Failure::usage(why));
+        }
     }
     Ok(())
 }
 
 /// How much is written between flushes to disk. Flushing as it goes keeps the last flush short, so
 /// that it cannot outlast the deadline and throw away a complete output.
-const SYNC_EVERY: u64 = 256 << 20;
+pub const SYNC_EVERY: u64 = 256 << 20;
 
-/// The destination of a `read`.
+/// The destination of a `read`, or of the image `import` and `child` make.
 pub enum Sink {
     Stdout(File),
     File {
@@ -197,7 +207,7 @@ pub enum Sink {
 
 impl Sink {
     /// Check the destination and create it (the partial file, for a file).
-    pub fn create(output: &str, force: bool, opened: &Opened) -> Result<Self, Failure> {
+    pub fn create(output: &str, force: bool, existing: &Existing<'_>) -> Result<Self, Failure> {
         if output == "-" {
             if std::io::stdout().is_terminal() {
                 return Err(Failure::usage(
@@ -236,7 +246,7 @@ impl Sink {
                         "the output exists; pass --force to replace it",
                     ));
                 }
-                check_existing(&target, opened)?;
+                check_existing(&target, existing)?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(io("cannot examine the output", &e)),
@@ -264,6 +274,15 @@ impl Sink {
             force,
             unsynced: 0,
         })
+    }
+
+    /// A second handle on the partial file, to write an image into by position.
+    pub fn store_file(&self) -> Result<File, Failure> {
+        match self {
+            Self::Stdout(file) | Self::File { file, .. } => file
+                .try_clone()
+                .map_err(|e| io("cannot write the output", &e)),
+        }
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), Failure> {

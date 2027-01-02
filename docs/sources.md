@@ -456,3 +456,16 @@ The choices are in `docs/writer-plan.md`, "Rules the writer follows". Where they
   valid entry (2.3.3 would make that file corrupt).
 - 2.6.2.6.3 says stale locator paths have to be updated; they are only when the caller gives paths.
 - 2.2.2: DataWriteGuid changes before the first change a virtual disk read could see; a locator path change is not one.
+
+## Writer, phase 2, second half: disk writes (2027-01-01)
+
+Sections re-read from `ms-vhdx.json` for `vhdx.write.alloc`, `.bitmap`, `.log` and `.crash`: 2.2.2, 2.3.1.1, 2.4, 2.5,
+2.5.1, 2.5.1.1 and 2.5.1.2. Everything written has been read back by this crate's reader only; **Windows has not opened
+an image a session wrote**. The choices are in `docs/writer-plan.md`, "Writes" and "Blocks". Where they meet the text:
+
+- 2.5.1.1 lets an undefined or unmapped block keep an offset to old contents. The writer never reuses it: a write to
+  such a block appends a new one, which reads as zeros around the data, as this reader read the old state.
+- 2.5.1.1: in a child, only a not present block becomes partially present. A zero, unmapped or undefined one becomes
+  fully present, since a clear bit would bring the parent's data back.
+- 2.4: the bit range of a newly partial block is written whole, so bits left in the bitmap block do not count.
+- Not verified: how Windows treats a child whose bitmap block was allocated by this writer.

@@ -413,6 +413,12 @@ impl Bat {
         &self.geometry
     }
 
+    /// The file offset of entry `index`, which is less than [`total_entries`](Self::total_entries).
+    #[cfg(feature = "write")]
+    pub(crate) const fn entry_at(&self, index: u64) -> u64 {
+        self.region_offset + index * ENTRY_SIZE
+    }
+
     /// The number of entries the geometry needs.
     #[must_use]
     pub const fn total_entries(&self) -> u64 {

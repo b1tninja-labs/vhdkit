@@ -5,8 +5,10 @@
 - `vhdkit`: new off-by-default `write` feature (`vhdkit::write`, `vhdkit::ByteStore`): create an empty dynamic or
   fixed image, import a raw disk, and create an empty differencing child of a parent. `write::Session` opens an
   existing image writably: it updates the headers, applies a pending log to the file, and can replace a child's parent
-  locator paths through the log. There is no writing of disk data into an existing image yet. Windows has read back one imported dynamic image
-  and an empty child of it; other shapes are checked with this crate's reader only. Without the feature the API does not change.
+  locator paths through the log. `Session::write_at` writes whole logical sectors into a fixed, dynamic or differencing
+  image, appending blocks and setting sector bitmap bits; writes are durable after `flush` or `close`. Windows has read
+  back one imported dynamic image and an empty child of it; other shapes, and every image a session has written, are
+  checked with this crate's reader only. Without the feature the API does not change.
 - `vhdkit-cli`: new `import` (a raw disk file into a new VHDX) and `child` (an empty differencing child of a parent)
   commands. The output is published only when complete and never over an input or an existing VHDX file. The CLI now
   needs the library's `write` feature and depends on `getrandom` for the new GUIDs.

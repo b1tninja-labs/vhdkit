@@ -1665,17 +1665,745 @@ fn a_store_failure_during_a_writable_open_leaves_old_or_new() {
     }
 }
 
-#[test]
-#[ignore = "vhdx.write.alloc: not built"]
-fn a_new_block_holds_the_write_and_zeros() {}
+// Disk writes (`vhdx.write.alloc`, `.bitmap`, `.log`, `.crash`).
+
+/// Bytes that no zero, parent sector or other write holds.
+fn pattern(tag: u8, len: usize) -> Vec<u8> {
+    (0..len).map(|i| tag ^ (i / 512) as u8).collect()
+}
+
+const PARENT_TAG: u8 = 0xA5;
+
+/// Six blocks of 1 MB, the last one short, with nothing zero in any of them.
+fn full_parent(lss: u32) -> Disk {
+    let len = 5 * MB + 8192;
+    let raw = Raw::new(len, &[(0, &pattern(PARENT_TAG, len as usize))]);
+    imported(&raw, &small().with_logical_sector_size(lss))
+}
+
+fn bat_offset(disk: &Disk) -> u64 {
+    region::read(disk)
+        .unwrap()
+        .table
+        .resolve(None)
+        .unwrap()
+        .bat
+        .offset
+}
+
+fn bat_value(disk: &Disk, index: u64) -> u64 {
+    let at = bat_offset(disk) + 8 * index;
+    u64::from_le_bytes(disk.bytes(at, 8).try_into().unwrap())
+}
+
+fn set_bat(disk: &mut Disk, index: u64, value: u64) {
+    let at = bat_offset(disk) + 8 * index;
+    disk.put(at, &value.to_le_bytes());
+}
+
+/// An offset field that means nothing: past the end of the file.
+const STALE: u64 = 900 << 20;
+
+/// A dynamic image of six 1 MB blocks (the last one short) in the states 0, 1, 2, 3, 6 and 0.
+fn mixed_dynamic(lss: u32) -> Disk {
+    let len = 5 * MB + 8192;
+    let raw = Raw::new(len, &[(4 * MB, &pattern(0x44, MB as usize))]);
+    let mut disk = imported(&raw, &small().with_logical_sector_size(lss));
+    for (block, value) in [(0, 0), (1, 1 | STALE), (3, 3 | STALE), (5, 0)] {
+        set_bat(&mut disk, block, value);
+    }
+    disk
+}
+
+/// The index of the sector bitmap entry of chunk 0 for 1 MB blocks (2.5).
+const fn bitmap_index(lss: u32) -> u64 {
+    (1 << 23) * lss as u64 / MB
+}
+
+/// A child of `parent` with blocks of 1 MB in the states 0, 2, 3, 1, 0 and 0. With `stale`, its
+/// sector bitmap block is there already with every bit set.
+fn mixed_child(parent: &Disk, stale: bool) -> Disk {
+    let mut child = Disk::default();
+    let options = ChildOptions::new().with_block_size(MB as u32);
+    let lss = open(parent).logical_sector_size();
+    create_child(&mut child, &open(parent), &child_ids(), &paths(), &options).unwrap();
+    for (block, value) in [(1, 2), (2, 3 | STALE), (3, 1 | STALE)] {
+        set_bat(&mut child, block, value);
+    }
+    if stale {
+        let at = child.len();
+        child.put(at, &vec![0xFF; MB as usize]);
+        set_bat(&mut child, bitmap_index(lss), 6 | at);
+    }
+    child.fresh()
+}
+
+/// What a mixed child reads as before it is written.
+fn child_model(parent: &Disk) -> Vec<u8> {
+    let mut model = content(&open(parent));
+    model[MB as usize..4 * MB as usize].fill(0);
+    model
+}
+
+fn apply_write(model: &mut [u8], offset: u64, data: &[u8]) {
+    model[offset as usize..offset as usize + data.len()].copy_from_slice(data);
+}
+
+fn read_all<P: ByteSource>(session: &Session<Shared, P>) -> Vec<u8> {
+    let mut out = vec![0xEE; session.virtual_size() as usize];
+    session.read_at(0, &mut out).unwrap();
+    out
+}
+
+fn states(disk: &Disk, blocks: u64) -> Vec<u64> {
+    (0..blocks).map(|i| bat_value(disk, i) & 7).collect()
+}
+
+fn op_count(disk: &Shared) -> usize {
+    disk.0.borrow().ops.len()
+}
+
+fn flushes(ops: &[Op]) -> usize {
+    ops.iter().filter(|op| matches!(op, Op::Flush)).count()
+}
 
 #[test]
-#[ignore = "vhdx.write.bitmap: not built"]
-fn a_partial_write_to_a_child_keeps_the_parent_elsewhere() {}
+fn a_new_block_holds_the_write_and_zeros() {
+    for lss in [512u32, 4096] {
+        let base = mixed_dynamic(lss);
+        let unit = u64::from(lss);
+        let mut model = content(&open(&base));
+        let disk = Shared::new(base.fresh());
+        let mut session = session(&disk).unwrap();
+        let before = disk.disk().len();
+        let size = session.virtual_size();
+        for (i, (offset, len)) in [
+            (3 * unit, 2 * unit),
+            // Across the ends of blocks 1 and 2, and in place in blocks 0 and 4.
+            (MB - unit, 2 * unit),
+            (2 * MB - unit, 2 * unit),
+            (3 * MB, MB),
+            (4 * MB + unit, unit),
+            (0, unit),
+            (size - unit, unit),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let data = pattern(0x10 + i as u8, len as usize);
+            session.write_at(offset, &data).unwrap();
+            apply_write(&mut model, offset, &data);
+            assert!(
+                read_all(&session) == model,
+                "write {i}, before it is published"
+            );
+        }
+        session.flush().unwrap();
+        assert!(read_all(&session) == model);
+        let left = session.close().unwrap().disk();
+        // Five blocks are new: 0, 1, 2, 3 and 5.
+        assert_eq!(left.len(), before + 5 * MB);
+        assert_eq!(states(&left, 6), [6; 6]);
+        let image = open(&left);
+        validate(&image);
+        assert!(content(&image) == model);
+        assert_eq!(image.data_write_guid(), session_ids().data_write_guid);
+    }
+}
 
 #[test]
-#[ignore = "vhdx.write.crash: not built"]
-fn every_cut_point_opens_and_keeps_flushed_writes() {}
+fn a_write_to_a_fixed_image_is_in_place() {
+    let mut base = Disk::default();
+    create(&mut base, 3 * MB, &ids(), &small().with_fixed(true)).unwrap();
+    let disk = Shared::new(base.fresh());
+    let mut session = session(&disk).unwrap();
+    let opened = op_count(&disk);
+    session.write_at(MB - 512, &pattern(7, 1024)).unwrap();
+    // The DataWriteGuid, in both headers, and then the data, split at the block boundary: no flush
+    // after it and no log.
+    assert_eq!(
+        shape(&disk.disk().ops[opened..]),
+        ["w64+4", "f", "w128+4", "f", "w5119+0", "w5120+0"]
+    );
+    let header = header_at(&disk.disk(), 64 * 1024);
+    assert_eq!(header.data_write_guid, session_ids().data_write_guid);
+    assert_eq!(header.log_guid, Guid::ZERO);
+    let mut model = vec![0; 3 * MB as usize];
+    apply_write(&mut model, MB - 512, &pattern(7, 1024));
+    assert!(content(&open(&session.close().unwrap().disk())) == model);
+}
+
+#[test]
+fn a_refused_or_empty_write_changes_nothing() {
+    for lss in [512u32, 4096] {
+        let disk = Shared::new(mixed_dynamic(lss).fresh());
+        let mut session = session(&disk).unwrap();
+        let opened = op_count(&disk);
+        let size = session.virtual_size();
+        let unit = lss as usize;
+        let unaligned = Err(Error::Invalid(
+            "write not aligned to the logical sector size",
+        ));
+        let past = Err(Error::Invalid("write past the end of the virtual disk"));
+        assert_eq!(session.write_at(1, &vec![1; unit]), unaligned);
+        assert_eq!(session.write_at(0, &vec![1; unit - 1]), unaligned);
+        assert_eq!(session.write_at(size, &vec![1; unit]), past);
+        assert_eq!(
+            session.write_at(u64::MAX - u64::from(lss) + 1, &vec![1; unit]),
+            past
+        );
+        assert_eq!(session.write_at(size, &[]), Ok(()));
+        assert_eq!(op_count(&disk), opened);
+        assert!(!session.is_poisoned());
+        session.write_at(0, &vec![1; unit]).unwrap();
+    }
+}
+
+#[test]
+fn a_partial_write_to_a_child_keeps_the_parent_elsewhere() {
+    for (lss, stale) in [(512u32, true), (512, false), (4096, true)] {
+        let parent = full_parent(lss);
+        let base = mixed_child(&parent, stale);
+        let unit = u64::from(lss);
+        let mut model = child_model(&parent);
+        assert!(content(&chained(&base, &parent)) == model);
+        let disk = Shared::new(base.fresh());
+        let mut session = child_session(&disk, &parent, None).unwrap();
+        let size = session.virtual_size();
+        let writes = [
+            // Blocks 0 to 4, a few sectors each; block 5, all of it.
+            (unit, 3 * unit),
+            (MB + unit, unit),
+            (2 * MB + unit, unit),
+            (3 * MB + unit, unit),
+            (4 * MB + 5 * unit, unit),
+            (5 * MB, size - 5 * MB),
+            // Blocks 0 and 4 again: new sectors, sectors it has, and a run of both.
+            (9 * unit, unit),
+            (2 * unit, 4 * unit),
+            (unit, unit),
+            (4 * MB - unit, 2 * unit),
+        ];
+        for (i, (offset, len)) in writes.into_iter().enumerate() {
+            let data = pattern(0x10 + i as u8, len as usize);
+            session.write_at(offset, &data).unwrap();
+            apply_write(&mut model, offset, &data);
+            assert!(
+                read_all(&session) == model,
+                "write {i}, before it is published"
+            );
+            if i % 4 == 3 {
+                session.flush().unwrap();
+                assert!(read_all(&session) == model, "write {i}, published");
+            }
+        }
+        let left = session.close().unwrap().disk();
+        assert_eq!(states(&left, 6), [7, 6, 6, 6, 7, 6]);
+        let image = chained(&left, &parent);
+        assert!(content(&image) == model);
+        // The blocks a partial write made and the one bitmap block.
+        let bitmap = bat_value(&left, bitmap_index(lss));
+        assert_eq!(bitmap & 7, 6);
+        assert_eq!(left.len(), base.len() + 6 * MB + if stale { 0 } else { MB });
+        // Block 0's bits are the sectors written, whatever was there before.
+        let bits = left.bytes(bitmap >> 20 << 20, (MB / unit / 8) as usize);
+        let mut want = vec![0u8; bits.len()];
+        for sector in [1, 2, 3, 4, 5, 9] {
+            want[sector / 8] |= 1 << (sector % 8);
+        }
+        assert_eq!(bits, want);
+    }
+}
+
+#[test]
+fn data_written_in_place_needs_no_flush_and_no_commit() {
+    let parent = full_parent(512);
+    let disk = Shared::new(mixed_child(&parent, false).fresh());
+    let mut session = child_session(&disk, &parent, None).unwrap();
+    session.write_at(0, &pattern(1, 4096)).unwrap();
+    session.write_at(MB, &pattern(2, 4096)).unwrap();
+    // Before it is published and after: into a partially present block's own sectors, and into a
+    // fully present block.
+    for round in 0..2 {
+        let before = op_count(&disk);
+        session.write_at(512, &pattern(3, 1024)).unwrap();
+        session.write_at(MB + 8192, &pattern(4, 512)).unwrap();
+        let ops = disk.disk().ops[before..].to_vec();
+        assert!(
+            matches!(ops[..], [Op::Write(..), Op::Write(..)]),
+            "round {round}: {:?}",
+            shape(&ops)
+        );
+        session.flush().unwrap();
+    }
+    // With nothing to publish, a flush is the store's flush alone.
+    let before = op_count(&disk);
+    session.flush().unwrap();
+    assert_eq!(shape(&disk.disk().ops[before..]), ["f"]);
+}
+
+#[test]
+fn sequential_allocation_commits_once_per_flush() {
+    let mut base = Disk::default();
+    create(&mut base, 40 * MB, &ids(), &small()).unwrap();
+    let parent = full_parent(512);
+    let chunk = vec![7u8; 64 * 1024];
+
+    // 32 new blocks of a dynamic image, 512 writes.
+    let disk = Shared::new(base.fresh());
+    let mut dynamic = session(&disk).unwrap();
+    // The first write of a session: the DataWriteGuid, and the log when it is first used.
+    dynamic.write_at(39 * MB, &chunk).unwrap();
+    dynamic.flush().unwrap();
+    let before = op_count(&disk);
+    for i in 0..512 {
+        dynamic.write_at(i * 64 * 1024, &chunk).unwrap();
+    }
+    dynamic.flush().unwrap();
+    assert_eq!(flushes(&disk.disk().ops[before..]), 3);
+
+    // A child: 1,024 writes of 4 KB fill four blocks and set every bit.
+    let disk = Shared::new(mixed_child(&parent, false).fresh());
+    let mut child = child_session(&disk, &parent, None).unwrap();
+    child.write_at(5 * MB, &chunk[..4096]).unwrap();
+    child.flush().unwrap();
+    let before = op_count(&disk);
+    for i in 0..1024 {
+        child.write_at(i * 4096, &chunk[..4096]).unwrap();
+    }
+    child.flush().unwrap();
+    assert_eq!(flushes(&disk.disk().ops[before..]), 3);
+}
+
+/// The log writes of `ops`, each with the offsets its descriptors change.
+fn log_entries(ops: &[Op]) -> Vec<(Vec<u64>, Vec<u8>)> {
+    ops.iter()
+        .filter_map(|op| match op {
+            Op::Write(at, bytes) if (MB..2 * MB).contains(at) => {
+                assert_eq!(&bytes[..4], b"loge", "one write per entry here");
+                let count = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
+                let offsets = (0..count)
+                    .map(|i| {
+                        let d = &bytes[64 + 32 * i..][..32];
+                        u64::from_le_bytes(d[16..24].try_into().unwrap())
+                    })
+                    .collect();
+                Some((offsets, bytes.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn payload_never_goes_through_the_log() {
+    let parent = full_parent(512);
+    let base = mixed_child(&parent, false);
+    let disk = Shared::new(base.fresh());
+    let mut session = child_session(&disk, &parent, None).unwrap();
+    let data = vec![0xC3u8; 8192];
+    for offset in [0, 8192, MB, 4 * MB - 4096, 0] {
+        session.write_at(offset, &data).unwrap();
+        session.flush().unwrap();
+        session.write_at(offset, &data).unwrap();
+    }
+    let left = session.close().unwrap().disk();
+    let bat = bat_offset(&left);
+    let bitmap = bat_value(&left, bitmap_index(512)) >> 20 << 20;
+    let entries = log_entries(&left.ops);
+    assert!(entries.len() > 4);
+    for (offsets, bytes) in &entries {
+        for &at in offsets {
+            assert!(
+                (bat..bat + MB).contains(&at) || (bitmap..bitmap + MB).contains(&at),
+                "a descriptor at {at}"
+            );
+        }
+        assert!(
+            !bytes.windows(16).any(|w| w == [0xC3; 16]),
+            "payload in the log"
+        );
+    }
+    // The payload was written, outside the log.
+    assert!(
+        left.ops
+            .iter()
+            .any(|op| matches!(op, Op::Write(_, b) if b.starts_with(&data)))
+    );
+}
+
+#[test]
+fn changes_over_one_entry_are_split_into_valid_commits() {
+    // One 512-byte write every 16 MB: each new block of the child changes a bitmap sector of its
+    // own, so 200 of them do not fit an entry of 126 sectors.
+    const STEP: u64 = 16 * MB;
+    let mut parent = Disk::default();
+    create(&mut parent, 200 * STEP, &ids(), &small()).unwrap();
+    let parent = parent.fresh();
+    let mut base = Disk::default();
+    let options = ChildOptions::new().with_block_size(MB as u32);
+    create_child(&mut base, &open(&parent), &child_ids(), &paths(), &options).unwrap();
+    let base = base.fresh();
+
+    let disk = Shared::new(base.fresh());
+    let mut session = child_session(&disk, &parent, None).unwrap();
+    for i in 0..200 {
+        session.write_at(i * STEP, &[i as u8 + 1; 512]).unwrap();
+    }
+    // One commit was made by the writes themselves.
+    let unflushed = log_entries(&disk.disk().ops);
+    assert_eq!(unflushed.len(), 2, "the empty first entry and one commit");
+    session.flush().unwrap();
+    let flushed = op_count(&disk);
+    let left = session.into_store().disk();
+    let entries = log_entries(&left.ops);
+    assert_eq!(entries.len(), 3);
+    assert!(entries.iter().all(|(offsets, _)| offsets.len() <= 126));
+
+    let (opened, _) = cut_everywhere(&base, &left.ops, 512, 16, &mut |state, cut| {
+        let image = chained(state, &parent);
+        validate(&image);
+        let mut sector = [0u8; 512];
+        for i in 0..200u64 {
+            image.read_at(i * STEP, &mut sector).unwrap();
+            let new = [i as u8 + 1; 512];
+            assert!(
+                sector == new || (cut < flushed && sector == [0; 512]),
+                "cut {cut}, {i}"
+            );
+        }
+        true
+    });
+    assert!(opened > 100);
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    Write(u64, u64),
+    Flush,
+}
+
+/// What a script did: the content before it, each write with the operations issued when it began,
+/// and each flush with the operations issued when it returned and the writes made before it.
+struct Script {
+    base: Vec<u8>,
+    writes: Vec<(usize, u64, Vec<u8>)>,
+    flushed: Vec<(usize, usize)>,
+}
+
+impl Script {
+    fn run<P: ByteSource>(
+        disk: &Shared,
+        session: &mut Session<Shared, P>,
+        steps: &[Step],
+        tag: u8,
+    ) -> Self {
+        let unit = u64::from(session.logical_sector_size());
+        let mut script = Self {
+            base: read_all(session),
+            writes: Vec::new(),
+            flushed: Vec::new(),
+        };
+        let mut model = script.base.clone();
+        for step in steps {
+            match *step {
+                // In sectors, so that a script serves both sector sizes.
+                Step::Write(at, len) => {
+                    let offset = at / 4096 * 4096 + at % 4096 * unit;
+                    let tag = tag + script.writes.len() as u8;
+                    let data = pattern(tag, (len * unit) as usize);
+                    script.writes.push((op_count(disk), offset, data.clone()));
+                    session.write_at(offset, &data).unwrap();
+                    apply_write(&mut model, offset, &data);
+                }
+                Step::Flush => {
+                    session.flush().unwrap();
+                    script.flushed.push((op_count(disk), script.writes.len()));
+                }
+            }
+            assert!(read_all(session) == model);
+        }
+        script
+    }
+
+    /// Every sector of `got`, seen after `cut` operations, is what it held at the last flush that
+    /// had returned or what a write begun since put there.
+    fn judge(&self, got: &[u8], cut: usize, unit: usize) {
+        let kept = self
+            .flushed
+            .iter()
+            .filter(|&&(done, _)| done <= cut)
+            .map(|&(_, writes)| writes)
+            .next_back()
+            .unwrap_or(0);
+        let mut model = self.base.clone();
+        for (_, offset, data) in &self.writes[..kept] {
+            apply_write(&mut model, *offset, data);
+        }
+        if got == model {
+            return;
+        }
+        for (i, (sector, old)) in got.chunks(unit).zip(model.chunks(unit)).enumerate() {
+            if sector == old {
+                continue;
+            }
+            let at = (i * unit) as u64;
+            let newer = self.writes[kept..].iter().any(|(began, offset, data)| {
+                *began <= cut
+                    && (*offset..*offset + data.len() as u64).contains(&at)
+                    && data[(at - offset) as usize..][..unit] == *sector
+            });
+            assert!(
+                newer,
+                "cut {cut}, sector {i} is neither old nor new (first byte {:#x}, old {:#x})",
+                sector[0], old[0]
+            );
+        }
+    }
+}
+
+/// Writes given as `(block * 4096 + sector, sectors)`.
+fn script_steps() -> [Vec<Step>; 2] {
+    const B: u64 = 4096;
+    let first = vec![
+        Step::Write(1, 3),
+        Step::Write(B + 1, 1),
+        Step::Flush,
+        // Bits of a published block, sectors it has, and new blocks, before one commit.
+        Step::Write(6, 2),
+        Step::Write(2, 1),
+        Step::Write(B + 1, 2),
+        Step::Write(2 * B + 3, 1),
+        Step::Write(4 * B + 9, 1),
+        Step::Write(4 * B + 9, 1),
+        Step::Flush,
+        Step::Write(4 * B + 10, 2),
+        Step::Write(3 * B + 2, 1),
+        Step::Write(2, 5),
+        Step::Flush,
+        Step::Write(5 * B, 16),
+        Step::Write(20, 1),
+    ];
+    let second = vec![
+        Step::Write(30, 2),
+        Step::Write(3 * B, 1),
+        Step::Write(4 * B + 1, 1),
+        Step::Flush,
+        Step::Write(31, 2),
+        Step::Write(5 * B + 1, 1),
+    ];
+    [first, second]
+}
+
+/// Run the script on `base`, cut it everywhere, and for some of the states left: open it writably
+/// again, run more, and cut that too.
+fn crash_cuts(base: &Disk, parent: Option<&Disk>, unit: usize) {
+    let [first, second] = script_steps();
+    let open_writable = |disk: &Shared, ids: SessionIdentity| {
+        let options = SessionOptions::new();
+        match parent {
+            None => Session::open(disk.clone(), &ids, &options).map(Either::Plain),
+            Some(parent) => Session::open_child(disk.clone(), open(parent), &ids, None, &options)
+                .map(Either::Child),
+        }
+        .unwrap()
+    };
+    let look = |state: &Disk| {
+        let options = OpenOptions::new().with_log_replay(true);
+        let image = match parent {
+            None => Image::open(state, &options),
+            Some(p) => Image::open_chain(state, &options, &mut Only(p)),
+        }
+        .unwrap_or_else(|e| panic!("a cut state does not open: {e}"));
+        validate(&image);
+        content(&image)
+    };
+
+    let disk = Shared::new(base.fresh());
+    let script = match open_writable(&disk, session_ids()) {
+        Either::Plain(mut s) => Script::run(&disk, &mut s, &first, 0x10),
+        Either::Child(mut s) => Script::run(&disk, &mut s, &first, 0x10),
+    };
+    let mut states = Vec::new();
+    let mut n = 0u32;
+    let ops = disk.disk().ops;
+    cut_everywhere(base, &ops, unit, 32, &mut |state, cut| {
+        script.judge(&look(state), cut, unit);
+        n += 1;
+        if n % 97 == 0 {
+            states.push(state.fresh());
+        }
+        true
+    });
+    assert!(states.len() > 5, "{}", states.len());
+    let mut replayed = 0;
+    for state in states {
+        replayed += u32::from(Image::open(&state, &OpenOptions::new()).is_err());
+        let disk = Shared::new(state.fresh());
+        let script = match open_writable(&disk, later_ids()) {
+            Either::Plain(mut s) => Script::run(&disk, &mut s, &second, 0x60),
+            Either::Child(mut s) => Script::run(&disk, &mut s, &second, 0x60),
+        };
+        assert!(script.base == look(&state));
+        cut_everywhere(&state, &disk.disk().ops, unit, 8, &mut |twice, cut| {
+            script.judge(&look(twice), cut, unit);
+            true
+        });
+    }
+    assert!(replayed > 0);
+}
+
+enum Either<'a> {
+    Plain(Session<Shared>),
+    Child(Session<Shared, &'a Disk>),
+}
+
+#[test]
+fn every_cut_point_opens_and_keeps_flushed_writes() {
+    let parent = full_parent(512);
+    crash_cuts(&mixed_child(&parent, true), Some(&parent), 512);
+}
+
+#[test]
+fn every_cut_point_of_a_child_without_a_bitmap_block_is_old_or_new() {
+    let parent = full_parent(4096);
+    crash_cuts(&mixed_child(&parent, false), Some(&parent), 4096);
+}
+
+#[test]
+fn every_cut_point_of_a_dynamic_image_is_old_or_new() {
+    crash_cuts(&mixed_dynamic(512), None, 512);
+}
+
+#[test]
+fn a_write_past_the_first_chunk_uses_that_chunks_entries() {
+    // With 1 MB blocks and 512-byte sectors a chunk is 4 GB: 4,096 payload entries, then the
+    // chunk's sector bitmap entry.
+    const CHUNK: u64 = 4096 * MB;
+    let mut base = Disk::default();
+    create(&mut base, CHUNK + 4 * MB, &ids(), &small()).unwrap();
+    let disk = Shared::new(base.fresh());
+    let mut session = session(&disk).unwrap();
+    session.write_at(CHUNK + 512, &pattern(1, 1024)).unwrap();
+    let parent = session.close().unwrap().disk().fresh();
+    assert_eq!(bat_value(&parent, 4097) & 7, 6);
+
+    let mut child = Disk::default();
+    let options = ChildOptions::new().with_block_size(MB as u32);
+    create_child(&mut child, &open(&parent), &child_ids(), &paths(), &options).unwrap();
+    let disk = Shared::new(child.fresh());
+    let mut session = Session::open_child(
+        disk.clone(),
+        open(&parent),
+        &later_ids(),
+        None,
+        &SessionOptions::new(),
+    )
+    .unwrap();
+    session.write_at(CHUNK + 1024, &[9; 512]).unwrap();
+    let left = session.close().unwrap().disk();
+    // Block 4096 is the entry after the first chunk's bitmap entry; chunk 1's bitmap entry
+    // follows its 4,096 payload entries.
+    assert_eq!(bat_value(&left, 4097) & 7, 7);
+    assert_eq!(bat_value(&left, 2 * 4097 - 1) & 7, 6);
+    assert_eq!(bat_value(&left, 4096), 0, "chunk 0 has no bitmap block");
+    let image = chained(&left, &parent);
+    validate(&image);
+    let mut got = vec![0; 2048];
+    image.read_at(CHUNK, &mut got).unwrap();
+    let mut want = vec![0; 2048];
+    apply_write(&mut want, 512, &pattern(1, 1024));
+    apply_write(&mut want, 1024, &[9; 512]);
+    assert!(got == want);
+}
+
+#[test]
+fn a_store_failure_during_a_write_poisons_the_session() {
+    let parent = full_parent(512);
+    let base = mixed_child(&parent, false);
+    let model = child_model(&parent);
+    let mut new = model.clone();
+    apply_write(&mut new, 512, &pattern(1, 1024));
+    let run = |disk: &Shared| {
+        let mut session = child_session(disk, &parent, None).unwrap();
+        let opened = op_count(disk);
+        let result = session
+            .write_at(512, &pattern(1, 1024))
+            .and_then(|()| session.flush());
+        (session, opened, result)
+    };
+    let disk = Shared::new(base.fresh());
+    let (_, opened, result) = run(&disk);
+    result.unwrap();
+    let total = op_count(&disk);
+    for fail in opened..total {
+        let disk = Shared::new(Disk {
+            fail_at: Some(fail),
+            ..base.fresh()
+        });
+        let (mut session, _, result) = run(&disk);
+        assert_eq!(result, Err(Error::Source), "operation {fail}");
+        assert!(session.is_poisoned());
+        assert!(session.write_at(0, &[0; 512]).is_err());
+        assert!(session.read_at(0, &mut [0; 512]).is_err());
+        assert!(session.flush().is_err());
+        assert!(session.close().is_err());
+        let left = disk.disk();
+        assert_eq!(left.ops.len(), fail, "nothing follows the failure");
+        let got = content(&chained(&left, &parent));
+        assert!(got == model || got == new, "operation {fail}");
+    }
+}
+
+#[test]
+fn a_large_blocks_bits_span_bitmap_sectors() {
+    // A 32 MB block of 512-byte sectors has 65,536 bits: two sectors of the sector bitmap.
+    const BLOCK: u64 = 32 * MB;
+    let mut base = Disk::default();
+    create(&mut base, 2 * BLOCK, &ids(), &small()).unwrap();
+    let disk = Shared::new(base.fresh());
+    let mut session = session(&disk).unwrap();
+    for at in [BLOCK, BLOCK + 20 * MB, 2 * BLOCK - 512] {
+        session.write_at(at, &[0xA5; 512]).unwrap();
+    }
+    let parent = session.close().unwrap().disk().fresh();
+
+    let mut child = Disk::default();
+    let options = ChildOptions::new().with_block_size(BLOCK as u32);
+    create_child(&mut child, &open(&parent), &child_ids(), &paths(), &options).unwrap();
+    // A bitmap block with every bit set, left from before.
+    let bitmap = child.len();
+    child.put(bitmap, &vec![0xFF; MB as usize]);
+    set_bat(&mut child, (1 << 23) * 512 / BLOCK, 6 | bitmap);
+    let disk = Shared::new(child.fresh());
+    let mut session = Session::open_child(
+        disk.clone(),
+        open(&parent),
+        &later_ids(),
+        None,
+        &SessionOptions::new(),
+    )
+    .unwrap();
+    let writes = [BLOCK + 512, BLOCK + 16 * MB - 512, 2 * BLOCK - 1024];
+    for (i, at) in writes.into_iter().enumerate() {
+        session.write_at(at, &pattern(i as u8 + 1, 1024)).unwrap();
+        session.flush().unwrap();
+    }
+    let left = session.close().unwrap().disk();
+    assert_eq!(bat_value(&left, 1) & 7, 7);
+    let image = chained(&left, &parent);
+    validate(&image);
+    let mut want = vec![0; BLOCK as usize];
+    for at in [0, 20 * MB, BLOCK - 512] {
+        apply_write(&mut want, at, &[0xA5; 512]);
+    }
+    for (i, at) in writes.into_iter().enumerate() {
+        apply_write(&mut want, at - BLOCK, &pattern(i as u8 + 1, 1024));
+    }
+    let mut got = vec![0xEE; BLOCK as usize];
+    image.read_at(BLOCK, &mut got).unwrap();
+    assert!(got == want);
+}
 
 #[test]
 #[ignore = "vhdx.write.windows: not built"]

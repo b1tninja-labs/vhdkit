@@ -5,8 +5,8 @@ Written 2027-01-01 at the owner's request ("Plan the writer"). The owner gave th
 read from the extracted text on this date.
 Built since: the library part of phases 0 and 1 (`src/write.rs`; choices in `docs/sources.md`, "Writer, phases 0 and 1");
 the `vhdkit-cli` commands `import` and `child` (`vhdkit-cli/README.md`).
-The first half of phase 2 is built too: the writable session, the log writer and the replay into the file
-(`src/session.rs`, `src/logwrite.rs`). Block allocation, sector bitmaps and the `write_at` data path are not.
+Phase 2 is built too: the writable session, the log writer and the replay into the file, then block allocation, sector
+bitmaps and `Session::write_at` (`src/session.rs`, `src/logwrite.rs`). Windows has not opened an image a session wrote.
 
 ## Why
 
@@ -81,6 +81,24 @@ Where the specification leaves a choice, the choice made here is marked "ours".
   first entry).
 - **Closing.** Flush, then zero LogGuid (ours). A log region left behind by a switch is not reclaimed in this version.
 
+### Writes
+
+All ours.
+
+- **Alignment.** `Session::write_at` takes whole logical sectors: an offset and a length that are multiples of the
+  logical sector size. Anything else is refused and nothing changes. The crash guarantee is per logical sector, so the
+  writer does no read-modify-write of one. A host that needs 512-byte writes needs an image with 512-byte sectors.
+- **Deferred publication.** BAT and bitmap changes are not committed as they are made. They collect in memory as whole
+  4 KB sectors, which the session's reads see over the file, and are committed in one entry on `flush`, on `close`, and
+  when the next block's changes would not fit the entry. One block's changes (its BAT entry, its bitmap bits, a new
+  bitmap block's entry) are added together, so each commit leaves a valid image. The commit flushes first, so payload is
+  stable before the entry that publishes it. At most one entry's sectors are held (126 for a 1 MB log).
+- **Durability.** A write is durable only after `flush` or `close`. Before that a crash, or dropping the session, may
+  lose it; each logical sector then holds its old or a new value. This is what a disk with a write cache does.
+- **In place.** A write into sectors this file already holds is one store write: no flush, no log entry.
+- **Cost.** A flush with something to publish is three store flushes (payload, entry, applied sectors), however many
+  blocks were allocated since the last one. A session adds, once, two for DataWriteGuid and three to start the log.
+
 ### Blocks
 
 Allocation appends to the file. No trim, reuse, compaction, resize or merge in the first version. What a write does
@@ -90,7 +108,7 @@ depends on the block's state (2.4, 2.5.1.1, 2.5.1.2):
 |---|---|---|
 | FULLY_PRESENT | in place | in place; the bitmap is not consulted and not changed |
 | PARTIALLY_PRESENT | does not occur | data, flush, then set the bits written |
-| NOT_PRESENT | new block, zero around the write, FULLY_PRESENT | new block, PARTIALLY_PRESENT; the same entry sets the block's whole bit range, ones where written and zeros elsewhere, over any stale bits |
+| NOT_PRESENT | new block, zero around the write, FULLY_PRESENT | new block, PARTIALLY_PRESENT; the same entry sets the block's whole bit range, ones where written and zeros elsewhere, over any stale bits. A write that fills the block (up to the end of the disk) makes it FULLY_PRESENT instead and touches no bitmap |
 | ZERO, UNMAPPED, UNDEFINED | new block, zero around the write, FULLY_PRESENT | new block, zero around the write, FULLY_PRESENT. Never PARTIALLY_PRESENT: its clear bits would bring the parent's data back |
 
 ### Creation and chains

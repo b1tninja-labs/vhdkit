@@ -445,8 +445,7 @@ a moved chain, a grandchild. `vhdx.write.windows` stays open for written images 
 ## Writer, phase 2, first half: session, log and replay (2027-01-01)
 
 Sections re-read from `ms-vhdx.json` for `vhdx.write.session`, `.log` and `.replay`: 2.1, 2.2.2, 2.2.2.1, 2.3 to 2.3.3,
-2.5 to 2.5.1.2. The field positions the log writer uses are R6, as the reader has them. Everything written has been
-read back by this crate's reader only; **Windows has not opened an image a session wrote, nor replayed its log**.
+2.5 to 2.5.1.2. The field positions the log writer uses are R6, as the reader has them. Windows was tried afterwards (below).
 
 The choices are in `docs/writer-plan.md`, "Rules the writer follows". Where they meet the text:
 
@@ -460,8 +459,7 @@ The choices are in `docs/writer-plan.md`, "Rules the writer follows". Where they
 ## Writer, phase 2, second half: disk writes (2027-01-01)
 
 Sections re-read from `ms-vhdx.json` for `vhdx.write.alloc`, `.bitmap`, `.log` and `.crash`: 2.2.2, 2.3.1.1, 2.4, 2.5,
-2.5.1, 2.5.1.1 and 2.5.1.2. Everything written has been read back by this crate's reader only; **Windows has not opened
-an image a session wrote**. The choices are in `docs/writer-plan.md`, "Writes" and "Blocks". Where they meet the text:
+2.5.1, 2.5.1.1 and 2.5.1.2. Windows was tried afterwards (below). The choices are in `docs/writer-plan.md`, "Writes" and "Blocks". Where they meet the text:
 
 - 2.5.1.1 lets an undefined or unmapped block keep an offset to old contents. The writer never reuses it: a write to
   such a block appends a new one, which reads as zeros around the data, as this reader read the old state.
@@ -469,3 +467,14 @@ an image a session wrote**. The choices are in `docs/writer-plan.md`, "Writes" a
   fully present, since a clear bit would bring the parent's data back.
 - 2.4: the bit range of a newly partial block is written whole, so bits left in the bitmap block do not count.
 - Not verified: how Windows treats a child whose bitmap block was allocated by this writer.
+
+
+## Windows acceptance of session writes (2027-01-01)
+
+Windows 11, build 26300, elevated. A scratch program built on the library at `b97ad32` wrote 300 random sector-aligned
+ranges (same seed each time) into: a child of an imported image (2 MiB blocks), a fixed image, and a dynamic image with
+4096-byte sectors (1 MiB blocks), each then closed; and into a second child, where the store refused every write after
+the first log entry with data had been flushed, leaving `log_pending`. `Mount-VHD` attached the three closed images
+read-only and the pending one read-write, and each disk's SHA-256 equalled that of the expected 64 MiB. The base image
+file was unchanged. So Windows accepted that log and replayed it. Not tried: a log with zero descriptors or a wrapped
+ring, logs left by a cut at other points, a relocated parent path, a grandchild, block sizes above 2 MiB, real hardware.

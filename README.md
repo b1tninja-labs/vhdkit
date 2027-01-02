@@ -17,8 +17,9 @@ every GUID and the parent paths. `vhdkit-cli import` and `vhdkit-cli child` use 
 paths) and writes disk data into it: `virtual_size`, `read_at`, `write_at` and `flush`, over fixed, dynamic and
 differencing images. Writes are whole logical sectors, new blocks are appended, and a write is durable only after
 `flush` or `close`. Nothing is trimmed, compacted or merged. Crash behaviour is tested with a model store that loses,
-tears and reorders unflushed operations, not on real hardware. **Windows has not opened an image a session wrote**,
-nor replayed its log.
+tears and reorders unflushed operations, not on real hardware. On 2027-01-01 Windows (build 26300) read a written
+child, fixed image and 4096-byte-sector image correctly, and replayed one pending log this writer left
+(`docs/sources.md`).
 
 What it has been checked against: this crate's own reader, including cuts between flushes; and on 2027-01-01 Windows (build 26300) attached one
 imported dynamic image and an empty child of it and read back the source bytes (`docs/sources.md`). Fixed images,

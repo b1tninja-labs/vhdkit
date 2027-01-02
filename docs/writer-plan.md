@@ -6,7 +6,7 @@ read from the extracted text on this date.
 Built since: the library part of phases 0 and 1 (`src/write.rs`; choices in `docs/sources.md`, "Writer, phases 0 and 1");
 the `vhdkit-cli` commands `import` and `child` (`vhdkit-cli/README.md`).
 Phase 2 is built too: the writable session, the log writer and the replay into the file, then block allocation, sector
-bitmaps and `Session::write_at` (`src/session.rs`, `src/logwrite.rs`). Windows has not opened an image a session wrote.
+bitmaps and `Session::write_at` (`src/session.rs`, `src/logwrite.rs`). Windows has been tried on a few such images (`docs/sources.md`).
 
 ## Why
 

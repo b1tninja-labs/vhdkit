@@ -8,8 +8,8 @@
 //!
 //! An existing image is opened writably with [`Session`]: it updates the headers, applies a pending
 //! log to the file, can replace a child's parent locator paths and writes disk data
-//! ([`Session::write_at`]), durable after [`Session::flush`] or [`Session::close`]. Windows has not
-//! opened any image a session wrote.
+//! ([`Session::write_at`]), durable after [`Session::flush`] or [`Session::close`]. Windows has been
+//! tried on a few images a session wrote (`docs/sources.md`).
 //!
 //! # What the caller supplies
 //!

@@ -4,8 +4,8 @@ A child-process front end of `vhdkit::inspect` for a caller that must not load a
 privileged broker looking at an untrusted file). `inspect` makes one bounded, read-only inspection of one VHDX file and
 prints one line of JSON; `blocks` prints the allocation map of the virtual disk; `read` extracts bytes of the virtual
 disk; `import` makes a new VHDX image from a raw disk file and `child` an empty differencing child of a parent (both
-not yet published; Windows has read back one imported image and its empty child). Inputs are only ever opened read-only. It is a separate crate so the `vhdkit` library
-keeps `unsafe` forbidden and no I/O. Both crates are published on crates.io (0.1.0 on 2026-12-05, 0.1.1 on 2026-12-14).
+since 0.2.0). Inputs are only ever opened read-only. It is a separate crate so the `vhdkit` library
+keeps `unsafe` forbidden and no I/O. Both crates are published on crates.io.
 
 ## Contract
 

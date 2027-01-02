@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2027-01-01)
 
 - `vhdkit`: new off-by-default `write` feature (`vhdkit::write`, `vhdkit::ByteStore`): create an empty dynamic or
   fixed image, import a raw disk, and create an empty differencing child of a parent. `write::Session` opens an

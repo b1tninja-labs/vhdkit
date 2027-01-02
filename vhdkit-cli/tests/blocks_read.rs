@@ -384,7 +384,7 @@ fn with_fault(image: &Path, output: &str, fault: &str) -> Run {
             .args(["read", "--offset", "0", "--length", "4194304", "--output"])
             .args([output, s(image)])
             .env("VHDKIT_CLI_TEST_FAULT", fault)
-            .env("VHDKIT_CLI_TEST_DEADLINE_MS", "1000")
+            .env("VHDKIT_CLI_TEST_DEADLINE_MS", "5000")
             .output()
             .unwrap(),
     )

@@ -1,6 +1,6 @@
 [package]
 name = "vhdkit-cli"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Command-line front end of vhdkit: bounded inspection of a VHDX file, a listing of its blocks, positioned reads of the virtual disk, and creation of new images; inputs are only read."
@@ -16,7 +16,7 @@ name = "vhdkit-cli"
 path = "src/main.rs"
 
 [dependencies]
-vhdkit = { path = "..", version = "0.1.1", features = ["write"] }
+vhdkit = { path = "..", version = "0.2.0", features = ["write"] }
 # Random bytes for the new GUIDs of `import` and `child`: std has no generator and `unsafe` is
 # forbidden here. MIT OR Apache-2.0, minimum Rust 1.63.
 getrandom = "0.3"

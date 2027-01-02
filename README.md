@@ -1,12 +1,12 @@
 # vhdkit
 
-Read-only, sans-I/O reader for VHDX virtual disk images, built from the published [MS-VHDX] specification.
+Sans-I/O reader for VHDX virtual disk images, with an optional writer, built from the published [MS-VHDX] specification.
 
 The crate owns no file, socket, clock or random source and contains no `unsafe` (the manifest forbids it). It is
 `no_std` with `alloc`. The caller supplies bytes through the `ByteSource` trait; the reader never writes an image, never
 rewrites a header or a parent path, and replays the log only in memory, on request.
 
-## Creating images (feature `write`, not yet published)
+## Creating and writing images (feature `write`, since 0.2.0)
 
 The off-by-default `write` feature adds `vhdkit::write`, which creates a new image in an empty `ByteStore` (the
 caller's `write_at`, `set_len` and `flush` on top of `ByteSource`): an empty dynamic or fixed image (`create`), a raw
@@ -21,13 +21,13 @@ tears and reorders unflushed operations, not on real hardware. On 2027-01-01 Win
 child, fixed image and 4096-byte-sector image correctly, and replayed one pending log this writer left
 (`docs/sources.md`).
 
-What it has been checked against: this crate's own reader, including cuts between flushes; and on 2027-01-01 Windows (build 26300) attached one
-imported dynamic image and an empty child of it and read back the source bytes (`docs/sources.md`). Fixed images,
-4096-byte logical sectors and other sizes have not been tried with Windows. A child records its parent's
+Creation has been checked against this crate's own reader, including cuts between flushes; and on 2027-01-01 Windows (build 26300) attached one
+imported dynamic image and an empty child of it and read back the source bytes (`docs/sources.md`). Other sizes and shapes
+have been tried with this crate's reader only. A child records its parent's
 `DataWriteGuid`: writing to the parent afterwards breaks the child, so keep parents read-only.
 
-Published on crates.io as `vhdkit` (0.1.0 on 2026-12-05, 0.1.1 on 2026-12-14), with the `vhdkit-cli` command-line front end
-(same versions). There are no dependencies.
+Published on crates.io as `vhdkit`, with the `vhdkit-cli` command-line front end
+(same versions). The library has no dependencies.
 
 ## What is built
 
@@ -50,7 +50,7 @@ Built (`[ok]`):
 - a bounded inspection of one image for a caller that walks the chain itself (`vhdx.inspect`), and the separate
   `vhdkit-cli` front end over it, whose `inspect` command is this and whose `blocks` (allocation map) and `read`
   (extract virtual disk bytes) commands sit on the reader (`vhdx.cli`, `vhdx.cli.blocks`, `vhdx.cli.read`, see
-  `vhdkit-cli/README.md`). Its `import` and `child` commands make new images (`vhdx.write.cli`, not yet published).
+  `vhdkit-cli/README.md`). Its `import` and `child` commands make new images (`vhdx.write.cli`).
 
 Closed on 2026-12-03: `vhdx.guid` (byte order confirmed on seven real images, `docs/sources.md`) and
 `vhdx.hostile.alloc` (counting-allocator proof in the separate `vhdkit-allocprobe` crate).

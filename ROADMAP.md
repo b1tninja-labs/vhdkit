@@ -1,7 +1,7 @@
 # vhdkit roadmap: the obligation matrix and the open decisions
 
 Written 2026-12-02, updated 2026-12-03 and again through 2026-12-16 (the later changes carry their dates). `vhdkit` is a
-Rust library crate, published on crates.io (0.1.0 on 2026-12-05, 0.1.1 on 2026-12-14): a sans-I/O reader for VHDX images (read-only), and since 2027-01-01, behind the off-by-default `write` feature and not yet published, creation of new images
+Rust library crate, published on crates.io (0.1.0 on 2026-12-05, 0.1.1 on 2026-12-14): a sans-I/O reader for VHDX images (read-only), and since 2027-01-01, behind the off-by-default `write` feature prepared as 0.2.0 and not yet published, creating and writing images
 (scaffolded on 2026-12-03 at the owner's request, which overrides the plan-only rule written the day before).
 `PLAN.md` holds the design. Rows are `Status | Obligation | Anchor | Test`, the grammar `projecthub sync` reads for
 Rust projects; the row id leads the Obligation cell and the milestone closes it.

@@ -12,7 +12,7 @@ before. The crate is a no-I/O core, `no_std` with `alloc`; the caller supplies b
 
 Published on crates.io: `vhdkit` 0.1.0 (2026-12-05) and 0.1.1 (2026-12-14), and the separate package `vhdkit-cli`
 (same two versions); `vhdkit-allocprobe` is never published (`docs/publishing.md`). `vhdkit-cli` has five commands,
-`inspect`, `blocks`, `read`, and, not yet published, `import` and `child`.
+`inspect`, `blocks`, `read`, and, prepared as 0.2.0 and not yet published, `import` and `child`.
 
 ## Commands
 

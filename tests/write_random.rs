@@ -563,7 +563,7 @@ impl Oracle {
                 let chunk = block / ratio;
                 let (_, bitmap) = self.bat_entry(chunk * (ratio + 1) + ratio);
                 let bit = sector % (1 << 23);
-                if self.bytes(bitmap + bit / 8, 1)[0] >> (bit % 8) & 1 == 1 {
+                if (self.bytes(bitmap + bit / 8, 1)[0] >> (bit % 8)) & 1 == 1 {
                     self.bytes(offset + pos % self.block_size, n)
                 } else {
                     up()

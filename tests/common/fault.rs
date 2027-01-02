@@ -217,7 +217,7 @@ fn apply(disk: &mut Disk, op: &Op, kept: Kept, sector: usize) {
         }
         (Op::Write(at, bytes), Kept::Some(mask)) => {
             for (i, piece) in bytes.chunks(sector).enumerate() {
-                if mask >> (i % 64) & 1 == 1 {
+                if (mask >> (i % 64)) & 1 == 1 {
                     disk.put(at + (i * sector) as u64, piece);
                 }
             }

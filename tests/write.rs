@@ -1541,9 +1541,9 @@ fn cut_opens(
         writable(&disk).unwrap();
         let after = disk.disk();
         cut_everywhere(&state, &after.ops, 4096, 8, &mut |twice, _| {
-            let now = look(twice);
+            let after_second_cut = look(twice);
             // What had been done stays done.
-            assert!(now || !was, "an update was lost");
+            assert!(after_second_cut || !was, "an update was lost");
             true
         });
     }

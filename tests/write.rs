@@ -2405,6 +2405,51 @@ fn a_large_blocks_bits_span_bitmap_sectors() {
     assert!(got == want);
 }
 
+/// 2.2.2: a `LogLength` of zero is no log, and a log of no bytes overlaps nothing, whatever
+/// `LogOffset` says.
+#[test]
+fn a_write_across_the_offset_of_an_absent_log_is_not_a_write_over_the_log() {
+    let mut base = Disk::default();
+    let options = CreateOptions::new().with_block_size(8 * MB as u32);
+    create(&mut base, 32 * MB, &ids(), &options).unwrap();
+    // The first block goes to the end of the file: put the offset one MB into it.
+    let inside = base.len() + MB;
+    for at in [64 * 1024, 128 * 1024] {
+        let mut h = base.bytes(at, 4096);
+        h[68..72].fill(0);
+        h[72..80].copy_from_slice(&inside.to_le_bytes());
+        h[4..8].fill(0);
+        let crc = checksum(&h);
+        h[4..8].copy_from_slice(&crc.to_le_bytes());
+        base.put(at, &h);
+    }
+    let disk = Shared::new(base.fresh());
+    let mut session = session(&disk).unwrap();
+    session.write_at(MB - 512, &[0x5A; 1024]).unwrap();
+    let mut got = [0; 1024];
+    session.read_at(MB - 512, &mut got).unwrap();
+    assert_eq!(got, [0x5A; 1024]);
+    session.close().unwrap();
+}
+
+/// A replay may extend the file (2.3.3), but not past the caller's size cap, which
+/// [`OpenOptions::with_max_file_len`] puts on writing: the file would then be one the same options
+/// refuse to open.
+#[test]
+fn a_replay_past_the_size_cap_is_refused_before_anything_is_written() {
+    let mut b = ImageBuilder::new(4 * MB, MB as u32, 512).windows_layout();
+    b.log_guid = guid(0x7E);
+    // A data descriptor far past the end of the file.
+    let log = windows_log(guid(0x7E), WIN_SEQ, 64 * MB, &[0xAB; 4096]);
+    let base = Disk::from_bytes(&b.with_windows_log(log).build());
+    let capped =
+        SessionOptions::new().with_open_options(OpenOptions::new().with_max_file_len(32 * MB));
+    let disk = Shared::new(base.fresh());
+    let opened = Session::open(disk.clone(), &session_ids(), &capped);
+    assert_eq!(opened.map(|_| ()), Err(Error::Limit("image size")));
+    assert!(disk.disk().ops.is_empty());
+}
+
 #[test]
 #[ignore = "vhdx.write.windows: not built"]
 fn windows_reads_what_was_written() {}

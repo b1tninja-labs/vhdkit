@@ -53,7 +53,8 @@ Where the specification leaves a choice, the choice made here is marked "ours".
   LastFileOffset, rounded to 1 MB; replay into it; flush; only then leave the old log, by a header update with LogGuid
   zero (2.3.3). Only the last write to each byte is made, so the work is bounded by the file and repeating it after a
   cut gives the same bytes. A log whose descriptors reach below 192 KiB (the identifier and the headers) or into the
-  log region is refused: applying it would destroy what a second replay needs.
+  log region is refused: applying it would destroy what a second replay needs. So is one whose replay would take the
+  file past the caller's size cap, before anything is written.
 - **Starting a log without a crash window (ours).** A non-zero LogGuid with no valid entry is corrupt (2.3.3), so a
   LogGuid is never published ahead of its first entry: write an empty entry, flush, then publish LogGuid, LogOffset and
   LogVersion 0 in the header update. Creation preallocates a 1 MB log with LogGuid zero. A writable open leaves both
@@ -79,6 +80,11 @@ Where the specification leaves a choice, the choice made here is marked "ours".
 - **File size fields (2.3.1.1).** FlushedFileOffset is the flushed file size and LastFileOffset the size needed, both
   multiples of 1 MB; the file is kept a multiple of 1 MB (a file that is not one is extended and flushed before the
   first entry).
+- **Step 7 of 2.3.3 read to the letter does not stop on this log.** Entries are appended without gaps, so after the
+  ring has wrapped the intact ones can fill it exactly; the tail then stays where it was, and "less than" repeats for
+  ever. The reader stops on equal too (`src/log.rs`). Any writer that appends contiguously reaches that layout; what
+  Windows does with it here is unobserved (`vhdx.write.windows`).
+- **A `LogLength` of zero is no log (2.2.2).** Whatever `LogOffset` then says, no write is refused on its account.
 - **Closing.** Flush, then zero LogGuid (ours). A log region left behind by a switch is not reclaimed in this version.
 
 ### Writes
@@ -158,6 +164,24 @@ before phase 2.
 What the tests of item 2 do: at every cut point (inside a long run of unflushed writes, every sixteenth), all
 combinations of lost, whole and torn writes while they are few, and fixed pseudo-random samples with torn sectors and
 shuffled order. It is a sample, not an exhaustive search.
+
+Limits known and not closed:
+
+- The caps of the writable open (`SessionOptions::with_bat_limits`, by default 2^22 allocated blocks) are not applied
+  while a session allocates: a session can leave an image that the same options then refuse to open writably. The data
+  is intact and the reader opens it; raise the cap.
+- A session numbers its first log entry with the header's sequence number times 2^32, and with the plain header
+  sequence number once that product overflows (a header number of 2^32 or more, which no session of this crate
+  reaches from a created image). In that case a caller that also reused a `LogGuid` could leave older entries with
+  higher numbers. The contract asks for a fresh `LogGuid`.
+- A torn write inside one logical sector is outside the guarantee: a 4096-byte sector on a host that tears at 512
+  bytes can come back mixed.
+
+`tests/write_random.rs` adds a randomized differential test: random writes, flushes, reopens and cuts on dynamic,
+fixed and differencing images (and a chain of three), judged by the crate's reader and by a second reader written in
+the test from 2.2.2, 2.3 and 2.5, which replays by the steps of 2.3.3. Its cuts tear disk data at logical sectors and
+the log and headers at 512 bytes. It is a sample: it does not notice a missing flush after a log entry or after its
+application, which `src/session_tests.rs` does.
 
 ## Owner decisions
 

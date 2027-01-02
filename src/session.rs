@@ -178,7 +178,9 @@ impl<T: ByteStore> Session<T> {
     ///
     /// As [`Image::open`] and [`Image::validate_bat`]; [`Error::Invalid`] for a differencing
     /// image, a zero or reused GUID, a structure past the end of the file or a log that writes over
-    /// the headers or itself; [`Error::Limit`] for a header sequence number about to overflow;
+    /// the headers or itself; [`Error::Limit`] for a header sequence number about to overflow or a
+    /// log that would extend the file past the
+    /// [size cap](crate::disk::OpenOptions::with_max_file_len);
     /// the store's errors.
     pub fn open(
         store: T,
@@ -250,7 +252,7 @@ impl<T: ByteStore, P: ByteSource> Session<T, P> {
         };
         let (image, overlay) = image.into_plain();
         if let Some(overlay) = &overlay {
-            check_replay(overlay, image.header())?;
+            check_replay(overlay, image.header(), options.open.max_file_len())?;
         }
         // From the file, not from under the log.
         let slot = header::read_current(image.backing())?.slot;
@@ -741,7 +743,11 @@ impl<T: ByteStore, P: ByteSource> Session<T, P> {
             .checked_add(len)
             .filter(|&end| offset >= MIB && end <= file)
             .ok_or(Error::Invalid("write outside the file"))?;
-        if offset < h.log_offset + u64::from(h.log_length) && h.log_offset < end {
+        // A zero `LogLength` is no log (2.2.2): its offset names nothing to stay clear of.
+        if h.log_length != 0
+            && offset < h.log_offset + u64::from(h.log_length)
+            && h.log_offset < end
+        {
             return Err(Error::Invalid("write over the log"));
         }
         Ok(())
@@ -996,8 +1002,16 @@ fn check_chain<S: ByteSource, P: ByteSource>(
     Ok(())
 }
 
-/// A replayed write may change anything but the headers, and not the log it is read from.
-fn check_replay(overlay: &Overlay, header: &Header) -> Result<(), Error> {
+/// A replayed write may change anything but the headers, and not the log it is read from; the file
+/// it leaves, a multiple of 1 MB, stays within the size cap.
+fn check_replay(overlay: &Overlay, header: &Header, max_file_len: u64) -> Result<(), Error> {
+    if overlay
+        .virtual_len()
+        .checked_next_multiple_of(MIB)
+        .is_none_or(|len| len > max_file_len)
+    {
+        return Err(Error::Limit("image size"));
+    }
     let log_end = header.log_offset + u64::from(header.log_length);
     for (at, n, _) in overlay.writes() {
         if at < HEADERS_END {

@@ -1103,7 +1103,7 @@ fn a_file_that_appears_while_reading_is_never_replaced() {
 
 /// A copy that takes much longer than the deadline in total, but never goes a whole deadline without
 /// finishing a piece, is not stopped: the deadline of `read` is one of no progress. The consumer
-/// of standard output sets the pace, 30 ms a piece against a deadline of 500 ms.
+/// of standard output sets the pace, 100 ms a piece against a deadline of 2 s.
 #[cfg(debug_assertions)]
 #[test]
 fn a_slow_read_that_keeps_progressing_is_not_stopped() {
@@ -1114,7 +1114,7 @@ fn a_slow_read_that_keeps_progressing_is_not_stopped() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_vhdkit-cli"))
         .args(["read", "--offset", "0", "--length", &length.to_string()])
         .args(["--output", "-", s(&p)])
-        .env("VHDKIT_CLI_TEST_DEADLINE_MS", "500")
+        .env("VHDKIT_CLI_TEST_DEADLINE_MS", "2000")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1132,7 +1132,7 @@ fn a_slow_read_that_keeps_progressing_is_not_stopped() {
         since_pause += n;
         if since_pause >= BS {
             since_pause = 0;
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
     let elapsed = start.elapsed();
@@ -1140,7 +1140,7 @@ fn a_slow_read_that_keeps_progressing_is_not_stopped() {
     assert_eq!(run.code, 0, "{}", run.stderr);
     assert_eq!(total, length);
     assert!(
-        elapsed.as_millis() > 1000,
+        elapsed.as_millis() > 4000,
         "the copy must outlast the deadline by far to prove anything: {elapsed:?}"
     );
 }

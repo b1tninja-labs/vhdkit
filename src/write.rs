@@ -225,10 +225,10 @@ impl ChildOptions {
 pub struct ParentPaths<'a> {
     /// `relative_path`: relative to the child's path, `\` separated, for example `.\base.vhdx`.
     pub relative: Option<&'a str>,
-    /// `volume_path`: begins with `\\?\Volume{`.
+    /// `volume_path`: begins with `\\?\Volume{` and holds no `/`.
     pub volume: Option<&'a str>,
-    /// `absolute_win32_path`: begins with `\\?\`. Files written by Windows omit the prefix; this
-    /// writer follows the text (`docs/writer-plan.md`, W1).
+    /// `absolute_win32_path`: begins with `\\?\` and holds no `/`. Files written by Windows omit
+    /// the prefix; this writer follows the text (`docs/writer-plan.md`, W1).
     pub absolute_win32: Option<&'a str>,
 }
 
@@ -563,12 +563,16 @@ fn encode_locator(linkage: Guid, paths: &ParentPaths<'_>) -> Result<Vec<u8>, Err
     {
         return Err(RELATIVE);
     }
-    if paths.volume.is_some_and(|p| !p.starts_with(r"\\?\Volume{")) {
+    // Both are extended-length paths, which Windows does not normalise: `\` separates them.
+    if paths
+        .volume
+        .is_some_and(|p| !p.starts_with(r"\\?\Volume{") || p.contains('/'))
+    {
         return Err(VOLUME);
     }
     if paths
         .absolute_win32
-        .is_some_and(|p| !p.starts_with(r"\\?\") || p.len() == 4)
+        .is_some_and(|p| !p.starts_with(r"\\?\") || p.len() == 4 || p.contains('/'))
     {
         return Err(ABSOLUTE);
     }

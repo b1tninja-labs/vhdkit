@@ -1038,7 +1038,7 @@ fn a_new_block_of_an_import_is_described_by_the_bat() {
 }
 
 #[test]
-#[ignore = "vhdx.write.cli: built; tested in vhdkit-cli/tests/import_child.rs"]
+#[ignore = "vhdx.write.cli: built; tested in tests/import_child.rs"]
 fn the_cli_never_overwrites_an_input() {}
 
 fn session_ids() -> SessionIdentity {

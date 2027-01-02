@@ -1,11 +1,18 @@
 # vhdkit-cli
 
+`vhdkit-cli` is the command-line binary of the `vhdkit` package, behind its `cli` feature (off by default):
+
+    cargo install vhdkit --features cli
+
+That works from the first release after 0.2.0; from a checkout, `cargo install --path . --features cli`. Until 0.2.0 it
+was a separate package, `vhdkit-cli`: its 0.1.0, 0.1.1 and 0.2.0 stay on crates.io and get no further releases.
+
 A child-process front end of `vhdkit::inspect` for a caller that must not load an image parser in its own process (a
 privileged broker looking at an untrusted file). `inspect` makes one bounded, read-only inspection of one VHDX file and
 prints one line of JSON; `blocks` prints the allocation map of the virtual disk; `read` extracts bytes of the virtual
 disk; `import` makes a new VHDX image from a raw disk file and `child` an empty differencing child of a parent (both
-since 0.2.0). Inputs are only ever opened read-only. It is a separate crate so the `vhdkit` library
-keeps `unsafe` forbidden and no I/O. Both crates are published on crates.io.
+since 0.2.0). Inputs are only ever opened read-only. It is a separate binary target, so the `vhdkit` library
+keeps `unsafe` forbidden, does no I/O and has no dependencies.
 
 ## Contract
 
@@ -238,11 +245,14 @@ The paths are the writer's text, never opened as written by this tool, and they 
 
 ## Build and test
 
-Run from this directory:
+Run from the repository root:
 
     cargo fmt --check
-    cargo clippy --all-targets -- -D warnings
-    cargo test
+    cargo clippy --all-targets --features cli -- -D warnings
+    cargo test --features cli
+    cargo test --features cli,stable-tests    # adds the test that needs a std newer than 1.85
+
+The sources are in `src/bin/vhdkit-cli/`.
 
 `tests/cli.rs` runs the binary as a child process over derived images and checks the contract above, including that the
 file is not modified and a truncation and bit-flip sweep through the process boundary. `tests/blocks_read.rs` covers
@@ -253,6 +263,6 @@ a PowerShell pipe server). Minimum supported Rust version 1.85.
 ## Platforms
 
 Windows opens with `share_mode(7)` and reads with `seek_read`; Unix reads with `read_at` from `std::os::unix::fs`.
-CI (`.github/workflows/ci.yml`) builds and tests the crate on `ubuntu-latest` and `windows-latest` (the release build
+CI (`.github/workflows/ci.yml`) builds and tests the binary on `ubuntu-latest` and `windows-latest` (the release build
 too, since the panic and deadline seams exist only in debug builds), and on Rust 1.85. The Linux leg has been a blocking
 check since 2026-12-04 (commit `21e5fc8`, which removed `continue-on-error`).

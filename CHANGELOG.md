@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The command-line front end is now the `cli` feature of `vhdkit` (`cargo install vhdkit --features cli`); the installed
+  command is still `vhdkit-cli`. The feature turns on `write` and the optional `getrandom`; the default library is
+  unchanged, with no dependencies. The separate package `vhdkit-cli` (0.1.0, 0.1.1, 0.2.0) stays on crates.io and gets
+  no further releases.
+
 ## 0.2.0 (2027-01-01)
 
 - `vhdkit`: new off-by-default `write` feature (`vhdkit::write`, `vhdkit::ByteStore`): create an empty dynamic or

@@ -6,8 +6,8 @@ Status: **scaffolded 2026-12-03 at the owner's request; M0 to M4 built, M5 open,
 scaffolding ahead of its wave as the failure mode); the owner's request of 2026-12-03 overrides that, as it did for
 `rdpkit`. The crate (`Cargo.toml`, `src/`, `tests/`) now holds the whole reader: GUID, CRC-32C, file type identifier,
 headers, region and metadata tables, BAT, the `Image` reader and extent planner, log detection and in-memory replay,
-differencing reads, the parent locator and chain, bounded `inspect`, and the hostile-input sweeps; the separate
-`vhdkit-cli` package adds `inspect`, `blocks` and `read` commands over it. In `ROADMAP.md` every
+differencing reads, the parent locator and chain, bounded `inspect`, and the hostile-input sweeps; the
+`vhdkit-cli` binary (a separate package up to 0.2.0, now behind the `cli` feature) adds `inspect`, `blocks` and `read` commands over it. In `ROADMAP.md` every
 row of M0 to M4 is `[ok]`. `vhdx.guid` closed on 2026-12-03 against seven real images (the specification is silent on
 the GUID byte order). `vhdx.hostile.alloc` closed the same day with a counting allocator in the separate
 `vhdkit-allocprobe` crate, since `unsafe` is forbidden in the library. M5 is `[open]`:

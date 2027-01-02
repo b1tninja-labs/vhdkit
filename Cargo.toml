@@ -3,7 +3,7 @@ name = "vhdkit"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Sans-I/O reader for VHDX virtual disk images, built from [MS-VHDX]; optional creating and writing."
+description = "Sans-I/O reader for VHDX virtual disk images, built from [MS-VHDX]; optional creating, writing and a CLI."
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/b1tninja-labs/vhdkit"
@@ -12,7 +12,7 @@ categories = ["parser-implementations", "no-std", "filesystem"]
 # An allow-list, so nothing new ships by accident. Not shipped: agent instructions and the owner's decision log.
 include = [
     "src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE", "PLAN.md", "ROADMAP.md",
-    "docs/layout.md", "docs/msrv.md", "docs/sources.md", "docs/publishing.md", "docs/tiny_image.txt", "docs/writer-plan.md",
+    "docs/layout.md", "docs/msrv.md", "docs/sources.md", "docs/publishing.md", "docs/tiny_image.txt", "docs/writer-plan.md", "docs/cli.md",
     "clippy.toml", "rustfmt.toml", "rust-toolchain.toml",
 ]
 # The name `vhdkit` was checked on 2026-12-03 and was free on crates.io; the owner decided to publish on 2026-12-05.
@@ -20,6 +20,41 @@ include = [
 [features]
 # Creation of new images (`vhdkit::write`). Off by default; without it the crate is the reader alone.
 write = []
+# The `vhdkit-cli` command (`cargo install vhdkit --features cli`). Off by default, so the library has no dependencies.
+cli = ["write", "dep:getrandom"]
+# CLI tests that need a std newer than the MSRV (`File::lock`, which Rust 1.85 lacks). Off by default so that
+# `cargo +1.85 test` compiles everywhere; the stable CI jobs and developers turn it on together with `cli`.
+stable-tests = []
+
+[dependencies]
+# Only for the `cli` feature: random bytes for the new GUIDs of `import` and `child`. std has no generator and
+# `unsafe` is forbidden here. MIT OR Apache-2.0, minimum Rust 1.63.
+getrandom = { version = "0.3", optional = true }
+
+[[bin]]
+name = "vhdkit-cli"
+path = "src/bin/vhdkit-cli/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "blocks_read"
+required-features = ["cli"]
+
+[[test]]
+name = "cli"
+required-features = ["cli"]
+
+[[test]]
+name = "hostile_args"
+required-features = ["cli"]
+
+[[test]]
+name = "import_child"
+required-features = ["cli"]
+
+[[test]]
+name = "special_files"
+required-features = ["cli"]
 
 [package.metadata.docs.rs]
 all-features = true

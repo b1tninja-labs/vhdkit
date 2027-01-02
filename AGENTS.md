@@ -10,9 +10,10 @@ The directory was plan-only on 2026-12-02. On 2026-12-03 the owner asked for the
 research, ROADMAP), which overrides the earlier "plan only, no scaffold" rule, exactly as it did for `rdpkit` the day
 before. The crate is a no-I/O core, `no_std` with `alloc`; the caller supplies bytes through `ByteSource`.
 
-Published on crates.io: `vhdkit` 0.1.0 (2026-12-05), 0.1.1 (2026-12-14) and 0.2.0 (2027-01-02), and the separate package
-`vhdkit-cli` (same versions); `vhdkit-allocprobe` is never published (`docs/publishing.md`). `vhdkit-cli` has five commands,
-`inspect`, `blocks`, `read`, `import` and `child`.
+Published on crates.io: `vhdkit` 0.1.0 (2026-12-05), 0.1.1 (2026-12-14) and 0.2.0 (2027-01-02); `vhdkit-allocprobe` is
+never published (`docs/publishing.md`). The command `vhdkit-cli` is a binary of this package behind the `cli` feature
+(sources in `src/bin/vhdkit-cli/`, contract in `docs/cli.md`); the separate package of that name (0.1.0, 0.1.1, 0.2.0) gets
+no further releases. It has five commands, `inspect`, `blocks`, `read`, `import` and `child`.
 
 ## Commands
 
@@ -21,11 +22,16 @@ Run from this directory, never from `D:\code`:
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
     cargo test
-    cargo doc --no-deps          # with RUSTDOCFLAGS=-D warnings
+    cargo clippy --all-targets --all-features -- -D warnings
+    cargo test --features write
+    cargo test --features cli
+    cargo test --features cli,stable-tests    # not on Rust 1.85
+    cargo doc --no-deps --all-features        # with RUSTDOCFLAGS=-D warnings
 
 `python -m projecthub shells verify --rust D:/code/vhdkit` runs the gate set in one pass. CI also builds on Rust 1.85.
 Do not raise `rust-version` without updating `clippy.toml`, `docs/msrv.md` and CI together. Add no dependency without
-reading its licence and saying why; the library has none, and `vhdkit-cli` has only `getrandom` (`docs/publishing.md`).
+reading its licence and saying why; the default library has none, and the `cli` feature adds only `getrandom`
+(`docs/publishing.md`).
 
 ## Invariants
 

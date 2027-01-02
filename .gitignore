@@ -1,4 +1,6 @@
 /target
+# Build output left by the former separate package; nothing else lives there.
+/vhdkit-cli/target
 *.log
 *.out
 

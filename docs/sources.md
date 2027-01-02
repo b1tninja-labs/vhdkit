@@ -260,7 +260,9 @@ All images are **derived**, built by the test builders from R1 to R6, R8 and R12
 
 ## The command-line crate (2026-12-03)
 
-`vhdkit-cli/` is a separate crate (D3) that wraps `inspect` for a caller that runs it as a child process. Its GUID
+Historical: it is now the binary in `src/bin/vhdkit-cli/` behind the `cli` feature (`docs/cli.md`).
+
+`vhdkit-cli` (then a separate crate in `vhdkit-cli/` (D3), now `src/bin/vhdkit-cli/` behind the `cli` feature) wraps `inspect` for a caller that runs it as a child process. Its GUID
 text is the lowercase 8-4-4-4-12 form of the MS-DTYP packet byte order (unverified when this section was written;
 confirmed the same day, "Real-image check"). The command-line crate now has three commands, `inspect`, `blocks` and
 `read`, and is published (`docs/publishing.md`). The real-image check as planned then, needing no Hyper-V: write a VHDX with a tool that does not (`diskpart` `create vdisk` from an elevated prompt uses the

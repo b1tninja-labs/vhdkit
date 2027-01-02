@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        crate: [., vhdkit-cli, vhdkit-allocprobe]
+        crate: [., vhdkit-allocprobe]
     defaults:
       run:
         working-directory: ${{ matrix.crate }}
@@ -28,14 +28,6 @@ jobs:
       # The library's fuzz and hostile-input tests run here as part of the normal
       # test run; expect them to take about 15-30 s.
       - run: cargo test
-      # The CLI's panic and deadline seams exist only in debug builds; the release binary is the one
-      # a caller ships, so run its tests too.
-      - run: cargo test --release
-        if: matrix.crate == 'vhdkit-cli'
-      # One Windows-only test needs File::lock, newer than the MSRV, so it sits behind a feature
-      # that the msrv job leaves off (docs/msrv.md).
-      - run: cargo test --features stable-tests
-        if: matrix.crate == 'vhdkit-cli'
       - run: cargo doc --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -48,25 +40,35 @@ jobs:
         if: matrix.crate == '.'
         env:
           RUSTDOCFLAGS: -D warnings
+      # The `vhdkit-cli` binary and its tests are behind the off-by-default `cli` feature.
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+        if: matrix.crate == '.'
+      - run: cargo test --features cli
+        if: matrix.crate == '.'
+      # The CLI's panic and deadline seams exist only in debug builds; the release binary is the one
+      # a caller ships, so run its tests too.
+      - run: cargo test --release --features cli
+        if: matrix.crate == '.'
+      # One Windows-only test needs File::lock, newer than the MSRV, so it sits behind a feature
+      # that the msrv job leaves off (docs/msrv.md).
+      - run: cargo test --features cli,stable-tests
+        if: matrix.crate == '.'
+      - run: cargo doc --no-deps --all-features
+        if: matrix.crate == '.'
+        env:
+          RUSTDOCFLAGS: -D warnings
   msrv:
-    name: msrv 1.85 (${{ matrix.crate }})
+    name: msrv 1.85
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        crate: [., vhdkit-cli]
-    defaults:
-      run:
-        working-directory: ${{ matrix.crate }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85
-      # rust-toolchain.toml in each crate pins "stable" and would override the
+      # rust-toolchain.toml pins "stable" and would override the
       # installed default, so name the toolchain explicitly.
       - run: cargo +1.85 test
       - run: cargo +1.85 test --features write
-        if: matrix.crate == '.'
+      - run: cargo +1.85 test --features cli
   nostd:
     name: no_std build (x86_64-unknown-none)
     runs-on: ubuntu-latest

@@ -8,7 +8,8 @@ one; it records what that workflow covers, what it leaves out, and a proposed ch
 The proposed jobs below are now in `.github/workflows/ci.yml`, and have run on GitHub since (the ubuntu CLI leg was
 reported green on 2026-12-04, commit `21e5fc8`). The file has since grown: the `check` matrix also covers
 `vhdkit-allocprobe`, and the CLI's tests also run as a release build (the panic and deadline seams exist only in debug
-builds). The list as adopted:
+builds). The list as adopted (historical where it says `vhdkit-cli/`: that package is now the `cli`
+feature of `vhdkit`, so the root leg runs its lints and tests with `--features cli`):
 
 - `check`: matrix `os: [ubuntu-latest, windows-latest]` x `crate: [., vhdkit-cli, vhdkit-allocprobe]`, `fail-fast: false`, stable Rust
   with `rustfmt` and `clippy`, `working-directory` set per crate, all four gates (the doc step with

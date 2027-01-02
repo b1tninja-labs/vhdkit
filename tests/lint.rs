@@ -10,6 +10,13 @@ fn sources() -> Vec<(String, String)> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
+        // `src/bin` is the command-line binary (feature `cli`), which does I/O by design. Any other
+        // directory would hide library modules from this scan.
+        assert!(
+            !path.is_dir() || path.file_name().is_some_and(|n| n == "bin"),
+            "{} is not scanned",
+            path.display()
+        );
         if path.extension().is_some_and(|e| e == "rs") {
             out.push((
                 path.file_name().unwrap().to_string_lossy().into_owned(),

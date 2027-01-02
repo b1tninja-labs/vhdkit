@@ -416,6 +416,12 @@ impl<S: ByteSource> Image<S> {
         }
     }
 
+    /// The bytes the image is read from, the replayed log over them when there is one.
+    #[cfg(feature = "write")]
+    pub(crate) const fn backing(&self) -> &impl ByteSource {
+        &self.backing
+    }
+
     /// The current header the image was opened with.
     #[must_use]
     pub const fn header(&self) -> &Header {

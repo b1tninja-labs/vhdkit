@@ -405,3 +405,28 @@ at byte 343,998,464), `ntfskit-cli` with its `image` feature (listing of `\Windo
 This is evidence for the chain, not the row: `vhdx.consumer` asks for an integration test in the consumer's repository
 (`winhive`), and no such test exists. The hive file is Microsoft evaluation content kept under `M:\fixtures\generated\`,
 outside every repository.
+
+## Writer, phases 0 and 1 (2027-01-01)
+
+Sections re-read from `ms-vhdx.json` for `vhdx.write.store`, `.create`, `.import` and `.child`: 2.1, 2.2 to 2.2.3.2, 2.3 to
+2.3.3, 2.5 to 2.5.1.2, 2.6 to 2.6.2.6.3. Offsets and equations are R1 to R6 and R8 above. Everything written has been
+read back by this crate's reader only; **nothing has been opened by Windows**.
+
+### Choices made where the specification or the plan is silent
+
+- Layout: header section, 1 MB log at 1 MB, metadata region at 2 MB (larger when copied items need it), BAT region
+  (the least multiple of 1 MB), blocks. Sequence numbers of the two new headers are 1 and 2. Creator text `vhdkit`.
+- Defaults for a new image: 32 MiB blocks, 512-byte logical and 4096-byte physical sectors; 2 MiB blocks for a child
+  (`docs/writer-plan.md`, W3).
+- A child copies the items with `IsVirtualDisk` set and the four known virtual-disk items whatever the parent's flag
+  says, never File Parameters or the parent locator; the copy is capped at 16 MiB.
+- A differencing parent must be opened with its whole chain, and every link is checked for a pending log and for the
+  new `FileWriteGuid`.
+- `relative_path` is refused when it is empty, begins with `\`, or holds `/` or `:` (2.6.2.6.3 names `\` as the
+  separator); `volume_path` must begin with `\\?\Volume{` and `absolute_win32_path` with `\\?\`.
+- A raw disk whose length is not a multiple of the logical sector size is refused, not padded.
+- An all-zero block of an imported dynamic image is `PAYLOAD_BLOCK_ZERO`, not `NOT_PRESENT`: in a dynamic image the
+  contents of a `NOT_PRESENT` block are undefined (2.5.1.1), and `ZERO` must read as zeros. The blocks of an empty
+  created image stay `NOT_PRESENT`, as in Windows-written files.
+- A fixed image has every block `PAYLOAD_BLOCK_FULLY_PRESENT` and `LeaveBlockAllocated` set; its zeros are left to the
+  store's growth.

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `vhdkit`: new off-by-default `write` feature (`vhdkit::write`, `vhdkit::ByteStore`): create an empty dynamic or
+  fixed image, import a raw disk, and create an empty differencing child of a parent. Only an empty store is written;
+  there is no writing into an existing image. Created images have been read back by this crate's reader only: **Windows
+  has not opened them**. Without the feature the API does not change.
 - `vhdkit`: a parent locator string outside its item is reported with the same `Error::Invalid` text on 32-bit and
   64-bit targets.
 - `vhdkit-cli`: `inspect`, `blocks` and `read` refuse a standard output or standard error redirected onto an input

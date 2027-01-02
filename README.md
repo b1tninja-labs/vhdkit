@@ -6,6 +6,17 @@ The crate owns no file, socket, clock or random source and contains no `unsafe` 
 `no_std` with `alloc`. The caller supplies bytes through the `ByteSource` trait; the reader never writes an image, never
 rewrites a header or a parent path, and replays the log only in memory, on request.
 
+## Creating images (feature `write`, not yet published)
+
+The off-by-default `write` feature adds `vhdkit::write`, which creates a new image in an empty `ByteStore` (the
+caller's `write_at`, `set_len` and `flush` on top of `ByteSource`): an empty dynamic or fixed image (`create`), a raw
+disk converted to VHDX (`import`) and an empty differencing child of a parent (`create_child`). The caller supplies
+every GUID and the parent paths. It does not write into an existing image, and `vhdkit-cli` has no command for it yet.
+
+What it has been checked against: this crate's own reader, including cuts between flushes. **Windows has not opened a
+created image**, so do not rely on one until it has (`ROADMAP.md`, `vhdx.write.windows`). A child records its parent's
+`DataWriteGuid`: writing to the parent afterwards breaks the child, so keep parents read-only.
+
 Published on crates.io as `vhdkit` (0.1.0 on 2026-12-05, 0.1.1 on 2026-12-14), with the `vhdkit-cli` command-line front end
 (same versions). There are no dependencies.
 
@@ -137,6 +148,8 @@ end to end).
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
     cargo test
+    cargo clippy --all-targets --features write -- -D warnings
+    cargo test --features write
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
 Run these from this directory. Minimum supported Rust version: 1.85 (`docs/msrv.md`, mirrored in `clippy.toml`).

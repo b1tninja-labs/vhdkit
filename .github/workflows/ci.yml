@@ -39,6 +39,15 @@ jobs:
       - run: cargo doc --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+      # The library's writer is behind the off-by-default `write` feature.
+      - run: cargo clippy --all-targets --features write -- -D warnings
+        if: matrix.crate == '.'
+      - run: cargo test --features write
+        if: matrix.crate == '.'
+      - run: cargo doc --no-deps --features write
+        if: matrix.crate == '.'
+        env:
+          RUSTDOCFLAGS: -D warnings
   msrv:
     name: msrv 1.85 (${{ matrix.crate }})
     runs-on: ubuntu-latest
@@ -56,6 +65,8 @@ jobs:
       # rust-toolchain.toml in each crate pins "stable" and would override the
       # installed default, so name the toolchain explicitly.
       - run: cargo +1.85 test
+      - run: cargo +1.85 test --features write
+        if: matrix.crate == '.'
   nostd:
     name: no_std build (x86_64-unknown-none)
     runs-on: ubuntu-latest
@@ -68,3 +79,4 @@ jobs:
       # A target with no operating system has no std, so this fails if the
       # library ever names std or a dependency that needs it.
       - run: cargo build --lib --target x86_64-unknown-none
+      - run: cargo build --lib --features write --target x86_64-unknown-none

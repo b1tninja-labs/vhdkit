@@ -3,7 +3,7 @@ name = "vhdkit"
 version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
-description = "Read-only, sans-I/O reader for VHDX virtual disk images, built from [MS-VHDX]."
+description = "Sans-I/O reader for VHDX virtual disk images, built from [MS-VHDX]; optional creation of new images."
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/b1tninja-labs/vhdkit"
@@ -12,10 +12,14 @@ categories = ["parser-implementations", "no-std", "filesystem"]
 # An allow-list, so nothing new ships by accident. Not shipped: agent instructions and the owner's decision log.
 include = [
     "src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE", "PLAN.md", "ROADMAP.md",
-    "docs/layout.md", "docs/msrv.md", "docs/sources.md", "docs/publishing.md", "docs/tiny_image.txt",
+    "docs/layout.md", "docs/msrv.md", "docs/sources.md", "docs/publishing.md", "docs/tiny_image.txt", "docs/writer-plan.md",
     "clippy.toml", "rustfmt.toml", "rust-toolchain.toml",
 ]
 # The name `vhdkit` was checked on 2026-12-03 and was free on crates.io; the owner decided to publish on 2026-12-05.
+
+[features]
+# Creation of new images (`vhdkit::write`). Off by default; without it the crate is the reader alone.
+write = []
 
 [lints.rust]
 unsafe_code = "forbid"

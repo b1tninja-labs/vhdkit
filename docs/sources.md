@@ -425,5 +425,8 @@ read back by this crate's reader only; **nothing has been opened by Windows**.
 - `relative_path` is refused when it is empty, begins with `\`, or holds `/` or `:` (2.6.2.6.3 names `\` as the
   separator); `volume_path` must begin with `\\?\Volume{` and `absolute_win32_path` with `\\?\`.
 - A raw disk whose length is not a multiple of the logical sector size is refused, not padded.
+- An all-zero block of an imported dynamic image is `PAYLOAD_BLOCK_ZERO`, not `NOT_PRESENT`: in a dynamic image the
+  contents of a `NOT_PRESENT` block are undefined (2.5.1.1), and `ZERO` must read as zeros. The blocks of an empty
+  created image stay `NOT_PRESENT`, as in Windows-written files.
 - A fixed image has every block `PAYLOAD_BLOCK_FULLY_PRESENT` and `LeaveBlockAllocated` set; its zeros are left to the
   store's growth.

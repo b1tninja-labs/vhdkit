@@ -101,6 +101,9 @@ const BAT_PIECE: usize = 64 * 1024;
 /// The `Required` value of a region table entry (2.2.3.2).
 const REGION_REQUIRED: u32 = 1;
 
+/// `PAYLOAD_BLOCK_ZERO`: the block must read as zeros (2.5.1.1).
+const ZERO: u64 = 2;
+
 /// `PAYLOAD_BLOCK_FULLY_PRESENT` (2.5.1.1).
 const FULLY_PRESENT: u64 = 6;
 
@@ -284,7 +287,9 @@ pub fn create<T: ByteStore + ?Sized>(
 /// (a raw disk image). The virtual size is the length of `raw`.
 ///
 /// `raw` is read in order, at most [`IMPORT_CHUNK`] bytes at a time. In a dynamic image a block
-/// that is all zeros is not allocated.
+/// that is all zeros is not allocated: it is marked `PAYLOAD_BLOCK_ZERO`, which every reader must
+/// read as zeros (2.5.1.1). (The blocks of a [`create`]d dynamic image are left
+/// `PAYLOAD_BLOCK_NOT_PRESENT`, as Windows leaves them.)
 ///
 /// # Errors
 ///
@@ -760,13 +765,12 @@ fn write_blocks<T: ByteStore + ?Sized, S: ByteSource + ?Sized>(
                 pos += len as u64;
             }
         }
-        if let Some(at) = at {
-            let index = geometry
-                .payload_entry_index(n)
-                .ok_or(Error::Invalid("payload block"))?;
-            // State in bits 0 to 2, the offset in MB from bit 20 (2.5.1).
-            entries.set(store, index, FULLY_PRESENT | ((at / MIB) << 20))?;
-        }
+        let index = geometry
+            .payload_entry_index(n)
+            .ok_or(Error::Invalid("payload block"))?;
+        // State in bits 0 to 2, the offset in MB from bit 20 (2.5.1).
+        let entry = at.map_or(ZERO, |at| FULLY_PRESENT | ((at / MIB) << 20));
+        entries.set(store, index, entry)?;
     }
     entries.write(store)
 }

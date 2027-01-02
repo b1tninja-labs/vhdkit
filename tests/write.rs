@@ -1098,7 +1098,7 @@ fn a_new_block_of_an_import_is_described_by_the_bat() {
             )
         })
         .collect();
-    assert_eq!(states, [0, 6 | (4 << 20), 0, 6 | (5 << 20), 6 | (6 << 20)]);
+    assert_eq!(states, [2, 6 | (4 << 20), 2, 6 | (5 << 20), 6 | (6 << 20)]);
     assert_eq!(
         PayloadState::from_raw((states[1] & 7) as u8),
         Ok(PayloadState::FullyPresent)
